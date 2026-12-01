@@ -106,22 +106,25 @@ Verify that:
    - **Eggs:** Add `ntopng Network Monitor`
    - **Nodes:** Add your target Wings node
 
-### 3. Allocate a Port
+### 3. Allocate a Dummy Port in Pterodactyl
+
+> **Important:** Because Wings binds a server's allocated port on the host to the Pterodactyl wrapper container, and `ntopng-host` runs with `--net=host`, the Pterodactyl allocation port **must be different** from `WEB_PORT` (default `3001`).
 
 1. Go to **Admin** -> **Nodes** -> select your node -> **Allocation**.
-2. Create an allocation for your desired web interface port (for example, `3001`).
+2. Create an unused dummy allocation port for the wrapper server (for example, `3099`).
 
 ### 4. Create the Server & Assign the Mount
 
 1. Go to **Admin** -> **Servers** -> **Create New**.
 2. Configure the server:
    - **Owner:** Your admin account
-   - **Default Allocation:** Select the port you allocated (e.g., `3001`)
+   - **Default Allocation:** Select your dummy port (e.g., `3099`) — **not** `3001`
    - **Nest / Egg:** Select `ntopng Network Monitor`
    - **Docker Image:** `ghcr.io/pterodactyl/yolks:debian`
    - **Variables:**
      - `INTERFACE_1`: Your host's primary network interface (check with `ip -br link`, e.g., `enp2s0` or `eth0`)
      - `INTERFACE_2`: Optional second interface to monitor (default: `pterodactyl0`; leave blank to disable)
+     - `WEB_PORT`: Port for the ntopng web UI (default: `3001`; must differ from the Pterodactyl allocation port)
      - `NTOPNG_IMAGE`: `ntop/ntopng:latest`
 3. After creating the server, go to **Admin** -> **Servers** -> select your new server -> **Mounts**, and attach the **Docker Socket** mount.
 
@@ -131,7 +134,7 @@ Verify that:
 2. Wait for `Welcome to ntopng` to appear in the console.
 3. Open the web UI in your browser:
    ```text
-   http://<server-ip>:<allocated-port>
+   http://<server-ip>:<WEB_PORT>
    ```
    *(Default ntopng login on first run is `admin` / `admin`; you will be prompted to set a new password.)*
 
@@ -154,6 +157,7 @@ ss -tulpn | grep 3001
 | --- | --- | --- | --- |
 | `INTERFACE_1` | Primary physical network interface on the host | `enp2s0` | Yes |
 | `INTERFACE_2` | Optional secondary interface (e.g., `pterodactyl0`). Leave empty to disable. | `pterodactyl0` | No |
+| `WEB_PORT` | HTTP port for the ntopng web UI (must differ from Pterodactyl's allocated port) | `3001` | Yes |
 | `NTOPNG_IMAGE` | Docker image used to run ntopng | `ntop/ntopng:latest` | Yes |
 
 ---

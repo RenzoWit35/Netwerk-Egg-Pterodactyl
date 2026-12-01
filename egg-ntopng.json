@@ -4,7 +4,7 @@
         "version": "PTDL_v2",
         "update_url": null
     },
-    "exported_at": "2026-12-01T16:48:00+01:00",
+    "exported_at": "2026-12-01T16:56:00+01:00",
     "name": "ntopng Network Monitor",
     "author": "admin@local",
     "description": "Realtime netwerkverkeer en app-herkenning (DPI) via ntopng op de host-interfaces.",
@@ -22,7 +22,7 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/sh\nset -e\n\nmkdir -p /mnt/server/bin\ncp /usr/local/bin/docker /mnt/server/bin/docker\nchmod +x /mnt/server/bin/docker\n\ncat << 'EOF' > /mnt/server/start.sh\n#!/bin/bash\nset -u\n\nDOCKER=\"/home/container/bin/docker\"\n\nif [ ! -S /var/run/docker.sock ]; then\n    echo \"[ERROR] /var/run/docker.sock is not mounted. Attach the Docker Socket mount to this server in Pterodactyl Admin.\"\n    exit 1\nfi\n\nif [ ! -r /var/run/docker.sock ] || [ ! -w /var/run/docker.sock ]; then\n    echo \"[ERROR] No read/write permission on /var/run/docker.sock. Run 'sudo setfacl -m u:pterodactyl:rw /var/run/docker.sock' on the host.\"\n    exit 1\nfi\n\n\"$DOCKER\" rm -f ntopng-host >/dev/null 2>&1 || true\n\"$DOCKER\" pull \"${NTOPNG_IMAGE}\"\n\nARGS=(-i \"${INTERFACE_1}\")\nif [ -n \"${INTERFACE_2:-}\" ]; then\n    ARGS+=(-i \"${INTERFACE_2}\")\nfi\n\ncleanup() {\n    echo \"Stopping ntopng-host...\"\n    \"$DOCKER\" stop -t 5 ntopng-host >/dev/null 2>&1 || true\n    exit 0\n}\ntrap cleanup TERM INT\n\n\"$DOCKER\" run --rm --name ntopng-host \\\n    --net=host \\\n    --cap-add=NET_ADMIN \\\n    --cap-add=NET_RAW \\\n    -v /opt/ntopng/data:/var/lib/ntopng \\\n    \"${NTOPNG_IMAGE}\" \\\n    \"${ARGS[@]}\" \\\n    -w \"${SERVER_PORT}\" \\\n    -d /var/lib/ntopng &\n\nPID=$!\nwait \"$PID\"\nEOF\n\nchmod +x /mnt/server/start.sh\necho \"Installatie voltooid.\"\n",
+            "script": "#!/bin/sh\nset -e\n\nmkdir -p /mnt/server/bin\ncp /usr/local/bin/docker /mnt/server/bin/docker\nchmod +x /mnt/server/bin/docker\n\ncat << 'EOF' > /mnt/server/start.sh\n#!/bin/bash\nset -u\n\nDOCKER=\"/home/container/bin/docker\"\nHTTP_PORT=\"${WEB_PORT:-3001}\"\n\nif [ ! -S /var/run/docker.sock ]; then\n    echo \"[ERROR] /var/run/docker.sock is not mounted. Attach the Docker Socket mount to this server in Pterodactyl Admin.\"\n    exit 1\nfi\n\nif [ ! -r /var/run/docker.sock ] || [ ! -w /var/run/docker.sock ]; then\n    echo \"[ERROR] No read/write permission on /var/run/docker.sock. Run 'sudo setfacl -m u:pterodactyl:rw /var/run/docker.sock' on the host.\"\n    exit 1\nfi\n\nif [ \"${HTTP_PORT}\" = \"${SERVER_PORT:-}\" ]; then\n    echo \"[ERROR] WEB_PORT (${HTTP_PORT}) conflicts with Pterodactyl's allocated SERVER_PORT (${SERVER_PORT}).\"\n    echo \"[ERROR] Because Wings binds SERVER_PORT to this wrapper container and ntopng uses --net=host, assign a different dummy allocation port in Pterodactyl (e.g., 3099) and keep WEB_PORT=${HTTP_PORT}.\"\n    exit 1\nfi\n\n\"$DOCKER\" rm -f ntopng-host >/dev/null 2>&1 || true\n\"$DOCKER\" pull \"${NTOPNG_IMAGE}\"\n\nARGS=(-i \"${INTERFACE_1}\")\nif [ -n \"${INTERFACE_2:-}\" ]; then\n    ARGS+=(-i \"${INTERFACE_2}\")\nfi\n\ncleanup() {\n    echo \"Stopping ntopng-host...\"\n    \"$DOCKER\" stop -t 5 ntopng-host >/dev/null 2>&1 || true\n    exit 0\n}\ntrap cleanup TERM INT\n\n\"$DOCKER\" run --rm --name ntopng-host \\\n    --net=host \\\n    --cap-add=NET_ADMIN \\\n    --cap-add=NET_RAW \\\n    -v /opt/ntopng/data:/var/lib/ntopng \\\n    \"${NTOPNG_IMAGE}\" \\\n    \"${ARGS[@]}\" \\\n    -w \"${HTTP_PORT}\" \\\n    -W 0 \\\n    -d /var/lib/ntopng &\n\nPID=$!\nwait \"$PID\"\nEOF\n\nchmod +x /mnt/server/start.sh\necho \"Installatie voltooid.\"\n",
             "container": "docker:cli",
             "entrypoint": "sh"
         }
@@ -46,6 +46,16 @@
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Webinterface Poort",
+            "description": "De HTTP-poort waarop ntopng op de host luistert (moet anders zijn dan de Pterodactyl-allocatiepoort).",
+            "env_variable": "WEB_PORT",
+            "default_value": "3001",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1024,65535",
             "field_type": "text"
         },
         {
