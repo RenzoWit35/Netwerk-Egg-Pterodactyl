@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="nl" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NetScope — Netwerk &amp; App Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-logo">NS</div>
+        <div>
+          <div class="brand-title">NetScope</div>
+          <div class="brand-sub" id="brandSub">100% Gratis • App-Iconen • Double NAT</div>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <div class="pill" title="Live snelheid (Download / Upload)">
+          <span class="dot ok" id="liveDot"></span>
+          <span>↓ <strong class="num" id="topRx">0 bps</strong></span>
+          <span>↑ <strong class="num" id="topTx">0 bps</strong></span>
+        </div>
+        <div class="pill" id="natPill">
+          <span class="dot ok" id="natDot"></span>
+          <strong id="natModeText">Double NAT</strong>
+        </div>
+        <div class="pill" id="dnsPill">
+          <span class="dot warn" id="dnsDot"></span>
+          <span id="dnsPillText">DNS Monitor</span>
+        </div>
+      </div>
+
+      <div class="controls">
+        <label class="toggle-label">
+          <input type="checkbox" id="noiseToggle" checked />
+          <span id="noiseToggleLabel">Systeemruis verbergen</span>
+        </label>
+        <button class="btn" id="scanBtn" type="button">⟳ <span id="scanBtnLabel">Scannen</span></button>
+        <button class="btn" id="langBtn" type="button">NL / EN</button>
+        <button class="btn" id="themeBtn" type="button" title="Donker / Licht thema">☾</button>
+      </div>
+    </div>
+
+    <nav class="tabs-bar">
+      <div class="container tabs-inner" id="tabsBar">
+        <button class="tab-btn active" data-tab="overview" id="tabBtnOverview">Overzicht</button>
+        <button class="tab-btn" data-tab="apps" id="tabBtnApps">Applicaties</button>
+        <button class="tab-btn" data-tab="devices" id="tabBtnDevices">Apparaten &amp; Double NAT</button>
+        <button class="tab-btn" data-tab="activity" id="tabBtnActivity">Live Activiteit</button>
+        <button class="tab-btn" data-tab="settings" id="tabBtnSettings">Pterodactyl &amp; Instellingen</button>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container main">
+    <!-- TAB 1: OVERZICHT -->
+    <section class="tab-panel active" id="tab-overview">
+      <div class="banner" id="dnsSetupBanner" style="display:none;">
+        <div>
+          <div class="banner-title" id="dnsBannerTitle">Tip voor volledig huisnetwerk + alle app-iconen</div>
+          <div class="banner-text" id="dnsBannerText"></div>
+        </div>
+        <button class="btn btn-primary" type="button" id="goSettingsBtn">Router-uitleg bekijken</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="kpi-label" id="kpiSpeedLabel">Live Netwerksnelheid</div>
+          <div class="kpi-value num" id="kpiSpeedVal">↓ 0 bps</div>
+          <div class="kpi-sub num" id="kpiSpeedSub">Upload: 0 bps • Piek: 0 bps</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" id="kpiDevicesLabel">Online Apparaten</div>
+          <div class="kpi-value num" id="kpiDevicesVal">0 / 0</div>
+          <div class="kpi-sub" id="kpiDevicesSub">Lokaal LAN + Modem NAT + Docker</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" id="kpiAppsLabel">Herkende Applicaties</div>
+          <div class="kpi-value num" id="kpiAppsVal">0</div>
+          <div class="kpi-sub" id="kpiAppsSub">Met app-iconen zonder paywall</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label" id="kpiEventsLabel">Verwerkte Verkeer-Events</div>
+          <div class="kpi-value num" id="kpiEventsVal">0</div>
+          <div class="kpi-sub num" id="kpiEventsSub">Systeemruis verborgen: 0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="bwChartTitle">Bandbreedte-verloop</h2>
+            <div class="kpi-sub" id="bwLegend">
+              <span style="color:#10b981;">■ Download (RX)</span> &nbsp;
+              <span style="color:#38bdf8;">■ Upload (TX)</span>
+            </div>
+          </div>
+          <div class="controls">
+            <select class="control-select" id="bwIfaceSelect">
+              <option value="all">Primaire interface (All)</option>
+            </select>
+            <select class="control-select" id="bwWindowSelect">
+              <option value="900">15 min</option>
+              <option value="3600" selected>1 uur</option>
+              <option value="86400">24 uur</option>
+              <option value="604800">7 dagen</option>
+            </select>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="bwCanvas"></canvas>
+          <div class="chart-tooltip" id="bwTooltip"></div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title" id="topAppsTitle">Top Applicaties</h2>
+            <button class="btn" type="button" id="seeAllAppsBtn">Alle apps →</button>
+          </div>
+          <div class="apps-grid" id="overviewTopApps"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title" id="topDevicesTitle">Meest Actieve Apparaten</h2>
+            <button class="btn" type="button" id="seeAllDevicesBtn">Alle apparaten →</button>
+          </div>
+          <div id="overviewTopDevices"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: APPLICATIES -->
+    <section class="tab-panel" id="tab-apps">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title" id="appsTabTitle">Alle Herkende Applicaties</h2>
+          <div class="controls">
+            <input type="search" class="control-input" id="appSearchInput" placeholder="Zoek app of domein..." />
+            <select class="control-select" id="appWindowSelect">
+              <option value="3600">Laatste uur</option>
+              <option value="86400" selected>24 uur</option>
+              <option value="604800">7 dagen</option>
+              <option value="2592000">30 dagen</option>
+            </select>
+          </div>
+        </div>
+        <div class="filter-bar">
+          <div class="filter-pills" id="appCatFilters"></div>
+        </div>
+        <div class="apps-grid" id="allAppsGrid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: APPARATEN & DOUBLE NAT -->
+    <section class="tab-panel" id="tab-devices">
+      <div class="card" style="margin-bottom:18px;">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="topoTitle">Double NAT Netwerktopologie</h2>
+            <div class="kpi-sub" id="topoSubtitle">Automatische route-detectie tussen Router, Modem en Pterodactyl</div>
+          </div>
+          <div class="controls">
+            <button class="btn" id="refreshTopoBtn" type="button">⟳ Topologie vernieuwen</button>
+          </div>
+        </div>
+        <div class="topo-chain" id="topoChain"></div>
+        <div class="kpi-sub" id="topoTips" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title" id="devicesTabTitle">Apparaten in het Netwerk</h2>
+          <div class="controls">
+            <input type="search" class="control-input" id="deviceSearchInput" placeholder="Zoek naam, IP, MAC, merk..." />
+          </div>
+        </div>
+        <div class="filter-bar">
+          <div class="filter-pills" id="zoneFilters">
+            <button class="chip active" data-zone="all">Alle zones</button>
+            <button class="chip" data-zone="inner_lan">Lokaal LAN</button>
+            <button class="chip" data-zone="outer_nat">Modem NAT</button>
+            <button class="chip" data-zone="docker">Docker / Pterodactyl</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Status &amp; Naam</th>
+                <th>IP-adres</th>
+                <th>Zone</th>
+                <th>MAC / Fabrikant</th>
+                <th>Meest Gebruikte Apps</th>
+                <th>Events</th>
+              </tr>
+            </thead>
+            <tbody id="devicesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LIVE ACTIVITEIT -->
+    <section class="tab-panel" id="tab-activity">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title" id="activityTabTitle">Live Verkeer &amp; DNS Activiteit</h2>
+          <div class="controls">
+            <input type="search" class="control-input" id="actSearchInput" placeholder="Filter domein, app of IP..." />
+            <select class="control-select" id="actSourceSelect">
+              <option value="all">Alle bronnen</option>
+              <option value="dns">LAN DNS-monitor</option>
+              <option value="adguard">AdGuard Home</option>
+            </select>
+            <button class="btn" id="pauseActBtn" type="button">⏸ Pauzeren</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tijd</th>
+                <th>Applicatie</th>
+                <th>Apparaat</th>
+                <th>Domein / Doel</th>
+                <th>Protocol / Poort</th>
+                <th>Bron</th>
+              </tr>
+            </thead>
+            <tbody id="activityTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: PTERODACTYL & INSTELLINGEN -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="card" style="margin-bottom:18px;">
+        <div class="card-header">
+          <h2 class="card-title" id="pteroTitle">Pterodactyl &amp; Docker Containers</h2>
+          <span class="kpi-sub" id="dockerStatusText">Controleren...</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Container</th>
+                <th>IP-adres</th>
+                <th>Image</th>
+                <th>Live Snelheid (RX / TX)</th>
+                <th>Totaal Verkeer</th>
+                <th>Geheugen</th>
+              </tr>
+            </thead>
+            <tbody id="containersTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title" id="routerGuideTitle">Router DNS Instellen (ASUS / Double NAT)</h2>
+          </div>
+          <div id="routerGuideContent" class="kpi-sub" style="font-size:13px;color:var(--text-muted);line-height:1.65;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title" id="systemStatusTitle">Systeemstatus &amp; Configuratie</h2>
+          </div>
+          <div id="systemStatusContent"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-over detailpaneel -->
+  <div class="drawer-backdrop" id="drawerBackdrop">
+    <aside class="drawer" aria-label="Details">
+      <div class="drawer-header">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+          <div id="drawerIcon" class="app-icon-box"></div>
+          <div style="min-width:0;">
+            <div id="drawerTitle" style="font-size:16px;font-weight:700;"></div>
+            <div id="drawerSubtitle" class="kpi-sub"></div>
+          </div>
+        </div>
+        <button class="btn" id="drawerCloseBtn" type="button">✕</button>
+      </div>
+      <div id="drawerBody"></div>
+    </aside>
+  </div>
+
+  <script src="/static/icons.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

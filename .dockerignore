@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+.dockerignore
+.venv
+.pytest_cache
+__pycache__
+tests
+legacy
+*.md
+egg-*.json
+*.db
+*.db-wal
+*.db-shm

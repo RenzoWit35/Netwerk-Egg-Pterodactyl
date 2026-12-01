@@ -1,0 +1,212 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-01T18:15:00+01:00",
+    "name": "NetScope Network Monitor",
+    "author": "admin@local",
+    "description": "100% gratis netwerk- en applicatiemonitor met 65+ app-iconen, Double NAT-topologie, LAN DNS-inzicht en Pterodactyl-containerverkeer.",
+    "features": null,
+    "docker_images": {
+        "Pterodactyl Debian": "ghcr.io/pterodactyl/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup": "/bin/bash /home/container/start.sh",
+    "config": {
+        "files": "{}",
+        "startup": "{\r\n    \"done\": \"NetScope is gestart op\"\r\n}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/sh\nset -e\n\napk add --no-cache curl ca-certificates tar >/dev/null 2>&1 || true\n\nmkdir -p /mnt/server/bin /mnt/server/source\ncp /usr/local/bin/docker /mnt/server/bin/docker\nchmod +x /mnt/server/bin/docker\n\necho \"Downloaden van NetScope broncode vanaf GitHub...\"\nrm -rf /tmp/netscope-src /tmp/netscope.tar.gz\ncurl -fsSL \"https://github.com/RenzoWit35/Netwerk-Egg-Pterodactyl/archive/refs/heads/main.tar.gz\" -o /tmp/netscope.tar.gz\nmkdir -p /tmp/netscope-src\ntar -xzf /tmp/netscope.tar.gz --strip-components=1 -C /tmp/netscope-src\nrm -rf /mnt/server/source/*\ncp -a /tmp/netscope-src/. /mnt/server/source/\nrm -rf /tmp/netscope-src /tmp/netscope.tar.gz\n\ncat << 'EOF' > /mnt/server/start.sh\n#!/bin/bash\nset -u\n\nDOCKER=\"/home/container/bin/docker\"\nHTTP_PORT=\"${WEB_PORT:-3001}\"\nREPO_TARBALL=\"https://github.com/RenzoWit35/Netwerk-Egg-Pterodactyl/archive/refs/heads/main.tar.gz\"\n\nif [ ! -S /var/run/docker.sock ]; then\n    echo \"[ERROR] /var/run/docker.sock is not mounted. Attach the Docker Socket mount to this server in Pterodactyl Admin.\"\n    exit 1\nfi\n\nif [ ! -r /var/run/docker.sock ] || [ ! -w /var/run/docker.sock ]; then\n    echo \"[ERROR] No read/write permission on /var/run/docker.sock. Run 'sudo setfacl -m u:pterodactyl:rw /var/run/docker.sock' on the host.\"\n    exit 1\nfi\n\nif [ \"${HTTP_PORT}\" = \"${SERVER_PORT:-}\" ]; then\n    echo \"[ERROR] WEB_PORT (${HTTP_PORT}) conflicts with Pterodactyl's allocated SERVER_PORT (${SERVER_PORT}).\"\n    echo \"[ERROR] Because Wings binds SERVER_PORT to this wrapper container and NetScope uses --net=host, assign a different dummy allocation port in Pterodactyl (e.g., 3099) and keep WEB_PORT=${HTTP_PORT}.\"\n    exit 1\nfi\n\nif [ \"${AUTO_UPDATE:-true}\" = \"true\" ] && command -v curl >/dev/null 2>&1; then\n    echo \"Controleren op NetScope updates...\"\n    if curl -fsSL --connect-timeout 5 --max-time 20 \"${REPO_TARBALL}\" -o /tmp/netscope-update.tar.gz; then\n        rm -rf /tmp/netscope-upd\n        mkdir -p /tmp/netscope-upd\n        if tar -xzf /tmp/netscope-update.tar.gz --strip-components=1 -C /tmp/netscope-upd; then\n            mkdir -p /home/container/source\n            rm -rf /home/container/source/*\n            cp -a /tmp/netscope-upd/. /home/container/source/\n            echo \"Broncode succesvol bijgewerkt.\"\n        fi\n        rm -rf /tmp/netscope-upd /tmp/netscope-update.tar.gz\n    else\n        echo \"[WARN] Update mislukt (offline of rate limit); bestaande lokale broncode wordt gebruikt.\"\n    fi\nfi\n\nif [ ! -f /home/container/source/Dockerfile ]; then\n    echo \"[ERROR] /home/container/source/Dockerfile ontbreekt. Voer een Reinstall van de server uit in Pterodactyl.\"\n    exit 1\nfi\n\n\"$DOCKER\" rm -f netscope-host >/dev/null 2>&1 || true\n\necho \"NetScope Docker image lokaal bouwen...\"\nif ! tar -C /home/container/source -cf - . | \"$DOCKER\" build -t netscope-monitor:local -; then\n    echo \"[ERROR] Docker build mislukt.\"\n    exit 1\nfi\n\nDOCKER_ARGS=(\n    --rm\n    --name netscope-host\n    --net=host\n    --cap-add=NET_ADMIN\n    --cap-add=NET_RAW\n    --cap-add=NET_BIND_SERVICE\n    -v /opt/netwerk-monitor/data:/data\n    -e \"WEB_PORT=${HTTP_PORT}\"\n    -e \"DATA_DIR=/data\"\n    -e \"INTERFACE_1=${INTERFACE_1:-enp2s0}\"\n    -e \"INTERFACE_2=${INTERFACE_2:-pterodactyl0}\"\n    -e \"LOCAL_SUBNET=${LOCAL_SUBNET:-192.168.50.0/24}\"\n    -e \"UPSTREAM_SUBNET=${UPSTREAM_SUBNET:-192.168.178.0/24}\"\n    -e \"DOCKER_SUBNET=${DOCKER_SUBNET:-172.18.0.0/16}\"\n    -e \"INNER_GATEWAY=${INNER_GATEWAY:-192.168.50.1}\"\n    -e \"OUTER_GATEWAY=${OUTER_GATEWAY:-192.168.178.1}\"\n    -e \"ENABLE_DNS_MONITOR=${ENABLE_DNS_MONITOR:-true}\"\n    -e \"DNS_BIND_IP=${DNS_BIND_IP:-auto}\"\n    -e \"DNS_PORT=${DNS_PORT:-53}\"\n    -e \"UPSTREAM_DNS=${UPSTREAM_DNS:-1.1.1.1,9.9.9.9}\"\n    -e \"MONITOR_DOCKER=${MONITOR_DOCKER:-true}\"\n    -e \"ADGUARD_URL=${ADGUARD_URL:-}\"\n    -e \"ADGUARD_AUTH=${ADGUARD_AUTH:-}\"\n    -e \"RETENTION_DAYS=${RETENTION_DAYS:-30}\"\n    -e \"DEFAULT_LANG=${DEFAULT_LANG:-nl}\"\n)\n\nif [ \"${MONITOR_DOCKER:-true}\" = \"true\" ]; then\n    DOCKER_ARGS+=(-v /var/run/docker.sock:/var/run/docker.sock:ro)\nfi\n\ncleanup() {\n    echo \"Stopping netscope-host...\"\n    \"$DOCKER\" stop -t 5 netscope-host >/dev/null 2>&1 || true\n    exit 0\n}\ntrap cleanup TERM INT\n\n\"$DOCKER\" run \"${DOCKER_ARGS[@]}\" netscope-monitor:local &\n\nPID=$!\nwait \"$PID\"\nEOF\n\nchmod +x /mnt/server/start.sh\necho \"Installatie van NetScope voltooid.\"\n",
+            "container": "docker:cli",
+            "entrypoint": "sh"
+        }
+    },
+    "variables": [
+        {
+            "name": "Webinterface Poort",
+            "description": "De HTTP-poort waarop NetScope luistert (moet anders zijn dan de dummy Pterodactyl-allocatiepoort, bijv. 3001 vs 3099).",
+            "env_variable": "WEB_PORT",
+            "default_value": "3001",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1024,65535",
+            "field_type": "text"
+        },
+        {
+            "name": "Primaire Netwerkinterface",
+            "description": "De fysieke netwerkkaart van de server (controleer met 'ip -br link', bijv. enp2s0).",
+            "env_variable": "INTERFACE_1",
+            "default_value": "enp2s0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Secundaire Netwerkinterface",
+            "description": "Optionele tweede interface zoals de Pterodactyl bridge (pterodactyl0). Laat leeg om uit te schakelen.",
+            "env_variable": "INTERFACE_2",
+            "default_value": "pterodactyl0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Lokaal LAN Subnet",
+            "description": "Het subnet achter jouw eigen router (bijv. 192.168.50.0/24 voor ASUS).",
+            "env_variable": "LOCAL_SUBNET",
+            "default_value": "192.168.50.0/24",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Upstream Modem Subnet (Double NAT)",
+            "description": "Het subnet van het provider-modem boven je router (bijv. 192.168.178.0/24 voor Ziggo). Laat leeg bij enkele NAT.",
+            "env_variable": "UPSTREAM_SUBNET",
+            "default_value": "192.168.178.0/24",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Docker / Pterodactyl Subnet",
+            "description": "Het Docker bridge subnet van Pterodactyl containers (standaard 172.18.0.0/16).",
+            "env_variable": "DOCKER_SUBNET",
+            "default_value": "172.18.0.0/16",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Eigen Router Gateway (Hop 1)",
+            "description": "IP-adres van je eigen router (bijv. 192.168.50.1).",
+            "env_variable": "INNER_GATEWAY",
+            "default_value": "192.168.50.1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:45",
+            "field_type": "text"
+        },
+        {
+            "name": "Modem Gateway (Hop 2)",
+            "description": "IP-adres van je provider-modem (bijv. 192.168.178.1). Laat leeg als je geen Double NAT hebt.",
+            "env_variable": "OUTER_GATEWAY",
+            "default_value": "192.168.178.1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:45",
+            "field_type": "text"
+        },
+        {
+            "name": "LAN DNS-Monitor Inschakelen",
+            "description": "Start ingebouwde DNS-forwarder op het LAN-IP zodat alle apparaten in huis app-iconen tonen (true/false).",
+            "env_variable": "ENABLE_DNS_MONITOR",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "DNS Bind IP",
+            "description": "'auto' kiest automatisch het LAN-IP van INTERFACE_1 (voorkomt conflict met systemd-resolved op 127.0.0.53).",
+            "env_variable": "DNS_BIND_IP",
+            "default_value": "auto",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:45",
+            "field_type": "text"
+        },
+        {
+            "name": "DNS Poort",
+            "description": "Poort voor de ingebouwde DNS-monitor (standaard 53).",
+            "env_variable": "DNS_PORT",
+            "default_value": "53",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,65535",
+            "field_type": "text"
+        },
+        {
+            "name": "Upstream DNS Servers",
+            "description": "Kommagescheiden DNS-servers waar NetScope queries naar doorstuurt (bijv. 1.1.1.1,9.9.9.9).",
+            "env_variable": "UPSTREAM_DNS",
+            "default_value": "1.1.1.1,9.9.9.9",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Docker / Pterodactyl Monitoring",
+            "description": "Lees container-verkeer via read-only /var/run/docker.sock (true/false).",
+            "env_variable": "MONITOR_DOCKER",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "AdGuard Home URL (Optioneel)",
+            "description": "Als je al AdGuard Home draait (bijv. http://192.168.50.2:3000), haalt NetScope daar direct app-activiteit op.",
+            "env_variable": "ADGUARD_URL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:256",
+            "field_type": "text"
+        },
+        {
+            "name": "AdGuard Home Login (Optioneel)",
+            "description": "Optionele inloggegevens voor AdGuard Home als gebruiker:wachtwoord.",
+            "env_variable": "ADGUARD_AUTH",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Historie Retentie (Dagen)",
+            "description": "Aantal dagen dat statistieken en historie lokaal bewaard blijven (standaard 30).",
+            "env_variable": "RETENTION_DAYS",
+            "default_value": "30",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,365",
+            "field_type": "text"
+        },
+        {
+            "name": "Standaard Taal",
+            "description": "Standaardtaal van de webinterface (nl of en).",
+            "env_variable": "DEFAULT_LANG",
+            "default_value": "nl",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:nl,en",
+            "field_type": "text"
+        },
+        {
+            "name": "Automatisch Updaten bij Start",
+            "description": "Haal bij herstart automatisch de nieuwste NetScope code van GitHub op en bouw opnieuw (true/false).",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        }
+    ]
+}

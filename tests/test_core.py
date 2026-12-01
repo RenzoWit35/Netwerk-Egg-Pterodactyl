@@ -1,0 +1,325 @@
+"""Uitgebreide unit- en integratietests voor NetScope."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import struct
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.app_catalog import APPS, identify_app
+from app.config import Settings, classify_subnet
+from app.database import Database
+from app.main import create_app
+from app.oui_vendors import infer_device_type, lookup_vendor, normalize_mac
+from app.sniffer import (
+    parse_dns_packet,
+    parse_http_host,
+    parse_ip_packet,
+    parse_tls_client_hello_sni,
+)
+from app.topology import classify_nat_mode
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _build_tls_client_hello(server_name: str) -> bytes:
+    name_bytes = server_name.encode("ascii")
+    sni_entry = b"\x00" + struct.pack("!H", len(name_bytes)) + name_bytes
+    sni_list = struct.pack("!H", len(sni_entry)) + sni_entry
+    sni_ext = struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
+    extensions = struct.pack("!H", len(sni_ext)) + sni_ext
+
+    body = (
+        b"\x03\x03"  # TLS 1.2 ClientHello version
+        + (b"\xAA" * 32)  # Random
+        + b"\x00"  # Session ID len 0
+        + struct.pack("!HH", 2, 0x1301)  # 1 cipher suite
+        + b"\x01\x00"  # 1 compression method (null)
+        + extensions
+    )
+    hs_header = b"\x01" + len(body).to_bytes(3, "big")
+    hs = hs_header + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
+
+
+def _build_dns_response_with_pointer(domain: str, ip_str: str) -> bytes:
+    txid = b"\x12\x34"
+    flags = b"\x81\x80"
+    counts = struct.pack("!HHHH", 1, 1, 0, 0)
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+    question = qname + struct.pack("!HH", 1, 1)
+    # Answer verwijst met compressie-pointer 0xC00C naar offset 12 (question name)
+    answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip_str)
+    return txid + flags + counts + question + answer
+
+
+def _build_ipv4_udp(src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes) -> bytes:
+    udp_len = 8 + len(payload)
+    udp_hdr = struct.pack("!HHHH", sport, dport, udp_len, 0)
+    total_len = 20 + udp_len
+    ip_hdr = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,
+        0,
+        total_len,
+        1,
+        0,
+        64,
+        17,
+        0,
+        socket.inet_aton(src_ip),
+        socket.inet_aton(dst_ip),
+    )
+    return ip_hdr + udp_hdr + payload
+
+
+def test_app_catalog_coverage_and_identification() -> None:
+    assert len(APPS) >= 65
+    assert identify_app(domain="rr3---sn-4g5e6nsz.googlevideo.com")["id"] == "youtube"
+    assert identify_app(domain="www.videoland.com")["id"] == "videoland"
+    assert identify_app(domain="start.npostart.nl")["id"] == "npostart"
+    assert identify_app(domain="www.ziggogo.tv")["id"] == "ziggogo"
+    assert identify_app(domain="mijn.ing.nl")["id"] == "dutchbanks"
+    assert identify_app(domain="gateway.discord.gg")["id"] == "discord"
+    assert identify_app(domain="pagead2.googlesyndication.com")["id"] == "ads_trackers"
+    assert identify_app(domain="iphone.local", proto="mdns")["is_noise"] is True
+    assert identify_app(proto="samsungsdp")["is_noise"] is True
+    assert identify_app(dst_port=25565)["id"] == "minecraft"
+    assert identify_app(dst_port=32400)["id"] == "plex"
+    assert identify_app(dst_port=41641)["id"] == "tailscale"
+
+
+def test_tls_sni_parser() -> None:
+    hello = _build_tls_client_hello("api.discord.com")
+    assert parse_tls_client_hello_sni(hello) == "api.discord.com"
+    assert parse_tls_client_hello_sni(b"\x16\x03\x01\x00\x05\x01\x00") is None
+    assert parse_tls_client_hello_sni(b"GET / HTTP/1.1\r\n") is None
+
+
+def test_dns_packet_parser_with_compression_and_loop_guard() -> None:
+    pkt = _build_dns_response_with_pointer("www.youtube.com", "142.250.179.206")
+    questions, answers = parse_dns_packet(pkt)
+    assert questions == ["www.youtube.com"]
+    assert answers == [("www.youtube.com", "142.250.179.206")]
+
+    # Zelf-referentiële pointer mag nooit oneindig loopen
+    bad = b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0c\x00\x01\x00\x01"
+    q_bad, a_bad = parse_dns_packet(bad)
+    assert q_bad == [] and a_bad == []
+
+
+def test_http_host_and_ip_linktypes() -> None:
+    assert parse_http_host(b"GET /news HTTP/1.1\r\nHost: tweakers.net:80\r\n\r\n") == "tweakers.net"
+    assert parse_http_host(b"\x16\x03\x01\x00\x10") is None
+
+    ip_pkt = _build_ipv4_udp("192.168.50.101", "1.1.1.1", 51234, 53, b"hello")
+
+    # Ethernet
+    eth = (b"\xaa" * 6) + (b"\xbb" * 6) + b"\x08\x00" + ip_pkt
+    res_eth = parse_ip_packet(eth, linktype=1)
+    assert res_eth is not None and res_eth["src_ip"] == "192.168.50.101" and res_eth["dst_port"] == 53
+
+    # Ethernet + 802.1Q VLAN
+    vlan = (b"\xaa" * 6) + (b"\xbb" * 6) + b"\x81\x00\x00\x0a\x08\x00" + ip_pkt
+    res_vlan = parse_ip_packet(vlan, linktype=1)
+    assert res_vlan is not None and res_vlan["dst_ip"] == "1.1.1.1"
+
+    # Linux SLL (113) & SLL2 (276) & Raw IP (101)
+    sll = b"\x00" * 14 + b"\x08\x00" + ip_pkt
+    sll2 = b"\x08\x00" + b"\x00" * 18 + ip_pkt
+    assert parse_ip_packet(sll, linktype=113)["proto"] == "UDP"
+    assert parse_ip_packet(sll2, linktype=276)["src_port"] == 51234
+    assert parse_ip_packet(ip_pkt, linktype=101)["payload"] == b"hello"
+
+
+def test_double_nat_classification_and_topology() -> None:
+    cfg = Settings()
+    assert classify_subnet("192.168.50.101", cfg) == ("inner_lan", "Lokaal LAN")
+    assert classify_subnet("192.168.178.184", cfg) == ("outer_nat", "Modem NAT")
+    assert classify_subnet("172.18.0.2", cfg) == ("docker", "Docker")
+    assert classify_subnet("169.254.10.5", cfg) == ("link_local", "Link-Local")
+    assert classify_subnet("1.1.1.1", cfg) == ("external", "Internet")
+
+    assert classify_nat_mode("192.168.50.1", "192.168.178.1") == "double_nat"
+    assert classify_nat_mode("192.168.50.1", "100.64.12.1") == "cgnat"
+    assert classify_nat_mode("192.168.50.1", "") == "single_nat"
+
+
+def test_oui_vendors_and_device_type() -> None:
+    assert normalize_mac("f0-2f-74-aa-10-01") == "F0:2F:74:AA:10:01"
+    assert lookup_vendor("F0:2F:74:AA:10:01") == "ASUS"
+    assert lookup_vendor("02:42:AC:12:00:02") == "Docker"
+    assert lookup_vendor("DA:11:22:33:44:55") == "Privé-MAC (Mobiel)"
+    assert infer_device_type(ip="192.168.50.1", inner_gateway="192.168.50.1") == "router"
+    assert infer_device_type(ip="192.168.178.1", outer_gateway="192.168.178.1") == "modem"
+    assert infer_device_type(subnet_zone="docker") == "docker"
+
+
+def test_database_operations_and_retention(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "netscope.db"))
+    now = int(time.time())
+    try:
+        db.upsert_device(
+            ip="192.168.50.101",
+            mac="D4:5D:64:11:22:33",
+            hostname="desktop-pc",
+            vendor="ASUS",
+            device_type="desktop",
+            now=now,
+        )
+        updated = db.update_device_custom("192.168.50.101", custom_name="PC van Renzo", device_type="server")
+        assert updated is not None and updated["custom_name"] == "PC van Renzo"
+
+        # Latere upsert mag custom_name en expliciet gekozen device_type niet wissen
+        db.upsert_device(ip="192.168.50.101", hostname="desktop-pc", device_type="unknown", now=now + 5)
+        devs = db.get_devices()
+        assert devs[0]["display_name"] == "PC van Renzo"
+        assert devs[0]["device_type"] == "server"
+
+        db.record_events_batch(
+            [
+                {
+                    "ts": now,
+                    "src_ip": "192.168.50.101",
+                    "dst_ip": "142.250.179.206",
+                    "dst_port": 443,
+                    "proto": "TLS",
+                    "domain": "www.youtube.com",
+                    "app_id": "youtube",
+                    "bytes": 2048,
+                    "source": "dns",
+                },
+                {
+                    "ts": now,
+                    "src_ip": "192.168.50.101",
+                    "dst_ip": "224.0.0.251",
+                    "dst_port": 5353,
+                    "proto": "mdns",
+                    "domain": "pc.local",
+                    "app_id": "mdns",
+                    "bytes": 120,
+                    "source": "sniffer:enp2s0",
+                },
+                {
+                    "ts": now - (40 * 86400),
+                    "src_ip": "192.168.50.101",
+                    "dst_ip": "1.1.1.1",
+                    "dst_port": 443,
+                    "proto": "TLS",
+                    "domain": "netflix.com",
+                    "app_id": "netflix",
+                    "bytes": 1000,
+                    "source": "dns",
+                },
+            ]
+        )
+        db.record_bandwidth(now, "all", 1_500_000.0, 400_000.0)
+
+        apps_clean = db.get_top_apps(window_seconds=3600, hide_noise=True)
+        assert [a["app_id"] for a in apps_clean] == ["youtube"]
+        apps_with_noise = db.get_top_apps(window_seconds=3600, hide_noise=False)
+        assert {a["app_id"] for a in apps_with_noise} == {"youtube", "mdns"}
+
+        overview = db.get_overview(window_seconds=3600, hide_noise=True)
+        assert overview["stats"]["total_events"] == 1
+        assert overview["stats"]["noise_events"] == 1
+
+        detail = db.get_app_detail("youtube", window_seconds=3600)
+        assert detail["summary"]["event_count"] == 1
+        assert detail["top_domains"][0]["domain"] == "www.youtube.com"
+
+        dev_detail = db.get_device_detail("192.168.50.101", window_seconds=3600)
+        assert dev_detail is not None and dev_detail["top_apps"][0]["app_id"] == "youtube"
+
+        act = db.get_activity(limit=50, hide_noise=True)
+        assert len(act) == 2 and act[0]["app_id"] == "youtube"
+
+        bw = db.get_bandwidth_history("all", window_seconds=3600)
+        assert len(bw) == 1
+
+        pruned = db.prune_old_data(retention_days=30)
+        assert pruned == 1
+        assert len(db.get_activity(limit=50, hide_noise=True)) == 1
+    finally:
+        db.close()
+
+
+def test_fastapi_endpoints_demo_mode(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=str(tmp_path / "demo_data"),
+        demo_mode=True,
+        enable_dns_monitor=False,
+        monitor_docker=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 200
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok" and health["demo_mode"] is True
+
+        ov = client.get("/api/overview").json()
+        assert ov["stats"]["total_devices"] >= 10
+        assert len(ov["top_apps"]) >= 5
+
+        apps = client.get("/api/apps").json()
+        assert apps["total"] >= 10
+
+        yt = client.get("/api/apps/youtube").json()
+        assert yt["app"]["id"] == "youtube"
+
+        devs = client.get("/api/devices").json()
+        assert devs["total"] >= 10
+
+        patch = client.patch(
+            "/api/devices/192.168.50.101",
+            json={"custom_name": "Gaming Rig", "device_type": "desktop"},
+        )
+        assert patch.status_code == 200
+        assert patch.json()["device"]["custom_name"] == "Gaming Rig"
+
+        assert client.get("/api/devices/192.168.50.101").status_code == 200
+        assert client.get("/api/devices/10.99.99.99").status_code == 404
+        assert client.get("/api/activity").status_code == 200
+        assert client.get("/api/bandwidth").status_code == 200
+        assert client.get("/api/topology").json()["nat_mode"] == "double_nat"
+        assert len(client.get("/api/containers").json()["containers"]) >= 1
+        assert client.get("/api/settings").json()["catalog_count"] == len(APPS)
+
+
+def test_fastapi_endpoints_empty_db(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=str(tmp_path / "empty_data"),
+        demo_mode=False,
+        enable_dns_monitor=False,
+        monitor_docker=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        ov = client.get("/api/overview").json()
+        assert ov["stats"]["total_events"] == 0
+        assert ov["top_apps"] == []
+        assert client.get("/api/apps").json()["apps"] == []
+        assert client.get("/api/activity").json()["events"] == []
+
+
+def test_eggs_and_icons_consistency() -> None:
+    for egg_rel in ("egg-netscope.json", "legacy/egg-ntopng.json"):
+        egg_path = ROOT_DIR / egg_rel
+        assert egg_path.is_file()
+        data = json.loads(egg_path.read_text(encoding="utf-8"))
+        assert data["meta"]["version"] == "PTDL_v2"
+        script = data["scripts"]["installation"]["script"]
+        assert "\r\n" not in script, f"CRLF gevonden in {egg_rel}"
+        assert len(data["variables"]) >= 4
+
+    icons_js = (ROOT_DIR / "app/static/icons.js").read_text(encoding="utf-8")
+    defined_icons = set(re.findall(r"^\s{4}([a-z0-9_]+):", icons_js, flags=re.MULTILINE))
+    missing = set(APPS.keys()) - defined_icons
+    assert not missing, f"App-iconen ontbreken in icons.js: {missing}"

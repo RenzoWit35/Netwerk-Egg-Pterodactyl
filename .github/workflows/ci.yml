@@ -1,0 +1,60 @@
+name: NetScope CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt pytest httpx
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: Check frontend JavaScript syntax
+        run: |
+          node --check app/static/icons.js
+          node --check app/static/app.js
+
+      - name: Validate Pterodactyl Egg JSON and shell scripts
+        run: |
+          python - <<'PY'
+          import json, subprocess, tempfile, os
+          for path in ["egg-netscope.json", "legacy/egg-ntopng.json"]:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              assert data["meta"]["version"] == "PTDL_v2", path
+              script = data["scripts"]["installation"]["script"]
+              assert "\r\n" not in script, f"CRLF detected in {path}"
+              with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as tf:
+                  tf.write(script)
+                  tpath = tf.name
+              try:
+                  subprocess.run(["sh", "-n", tpath], check=True)
+              finally:
+                  os.unlink(tpath)
+          print("All eggs valid!")
+          PY
+
+      - name: Build Docker image
+        run: docker build -t netscope-ci:test .
