@@ -8,7 +8,7 @@ This setup lets you start and stop `ntopng` directly from your Pterodactyl Panel
 
 ## How It Works
 
-Because `ntopng` needs access to the host's network interfaces (`--net=host`, `NET_ADMIN`, `NET_RAW`), the Egg uses a lightweight `docker:cli` container that launches and manages the `ntopng-host` container via a mounted Docker socket (`/var/run/docker.sock`) using Pterodactyl's `allowed_mounts` feature.
+Because `ntopng` needs access to the host's network interfaces (`--net=host`, `NET_ADMIN`, `NET_RAW`), the Egg's install script copies the static `docker` CLI binary from `docker:cli` and generates a `start.sh` wrapper inside `/home/container`. At runtime, the server uses Pterodactyl's official `ghcr.io/pterodactyl/yolks:debian` image to launch and manage the `ntopng-host` container via a mounted Docker socket (`/var/run/docker.sock`) using Pterodactyl's `allowed_mounts` feature.
 
 > **Security Note:** Mounting `/var/run/docker.sock` gives the container root-equivalent control over the host's Docker daemon. Only assign this Egg and mount to **admin-owned, trusted servers**—never expose it to untrusted users.
 
@@ -118,7 +118,7 @@ Verify that:
    - **Owner:** Your admin account
    - **Default Allocation:** Select the port you allocated (e.g., `3001`)
    - **Nest / Egg:** Select `ntopng Network Monitor`
-   - **Docker Image:** `docker:cli`
+   - **Docker Image:** `ghcr.io/pterodactyl/yolks:debian`
    - **Variables:**
      - `INTERFACE_1`: Your host's primary network interface (check with `ip -br link`, e.g., `enp2s0` or `eth0`)
      - `INTERFACE_2`: Optional second interface to monitor (default: `pterodactyl0`; leave blank to disable)

@@ -4,16 +4,16 @@
         "version": "PTDL_v2",
         "update_url": null
     },
-    "exported_at": "2026-12-01T16:00:00+01:00",
+    "exported_at": "2026-12-01T16:48:00+01:00",
     "name": "ntopng Network Monitor",
     "author": "admin@local",
     "description": "Realtime netwerkverkeer en app-herkenning (DPI) via ntopng op de host-interfaces.",
     "features": null,
     "docker_images": {
-        "Docker CLI": "docker:cli"
+        "Pterodactyl Debian": "ghcr.io/pterodactyl/yolks:debian"
     },
     "file_denylist": [],
-    "startup": "docker rm -f ntopng-host >/dev/null 2>&1 || true; docker pull {{NTOPNG_IMAGE}}; EXTRA_IF=\"\"; [ -n \"{{INTERFACE_2}}\" ] && EXTRA_IF=\"-i {{INTERFACE_2}}\"; docker run --rm --name ntopng-host --net=host --cap-add=NET_ADMIN --cap-add=NET_RAW -v /opt/ntopng/data:/var/lib/ntopng {{NTOPNG_IMAGE}} -i {{INTERFACE_1}} $EXTRA_IF -w {{SERVER_PORT}} -d /var/lib/ntopng & PID=$!; trap \"docker stop -t 5 ntopng-host >/dev/null 2>&1; exit 0\" TERM INT; wait $PID",
+    "startup": "/bin/bash /home/container/start.sh",
     "config": {
         "files": "{}",
         "startup": "{\r\n    \"done\": \"Welcome to ntopng\"\r\n}",
@@ -22,9 +22,9 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/ash\necho \"Installatie voltooid.\"\n",
-            "container": "alpine:3.19",
-            "entrypoint": "ash"
+            "script": "#!/bin/sh\nset -e\n\nmkdir -p /mnt/server/bin\ncp /usr/local/bin/docker /mnt/server/bin/docker\nchmod +x /mnt/server/bin/docker\n\ncat << 'EOF' > /mnt/server/start.sh\n#!/bin/bash\nset -u\n\nDOCKER=\"/home/container/bin/docker\"\n\nif [ ! -S /var/run/docker.sock ]; then\n    echo \"[ERROR] /var/run/docker.sock is not mounted. Attach the Docker Socket mount to this server in Pterodactyl Admin.\"\n    exit 1\nfi\n\nif [ ! -r /var/run/docker.sock ] || [ ! -w /var/run/docker.sock ]; then\n    echo \"[ERROR] No read/write permission on /var/run/docker.sock. Run 'sudo setfacl -m u:pterodactyl:rw /var/run/docker.sock' on the host.\"\n    exit 1\nfi\n\n\"$DOCKER\" rm -f ntopng-host >/dev/null 2>&1 || true\n\"$DOCKER\" pull \"${NTOPNG_IMAGE}\"\n\nARGS=(-i \"${INTERFACE_1}\")\nif [ -n \"${INTERFACE_2:-}\" ]; then\n    ARGS+=(-i \"${INTERFACE_2}\")\nfi\n\ncleanup() {\n    echo \"Stopping ntopng-host...\"\n    \"$DOCKER\" stop -t 5 ntopng-host >/dev/null 2>&1 || true\n    exit 0\n}\ntrap cleanup TERM INT\n\n\"$DOCKER\" run --rm --name ntopng-host \\\n    --net=host \\\n    --cap-add=NET_ADMIN \\\n    --cap-add=NET_RAW \\\n    -v /opt/ntopng/data:/var/lib/ntopng \\\n    \"${NTOPNG_IMAGE}\" \\\n    \"${ARGS[@]}\" \\\n    -w \"${SERVER_PORT}\" \\\n    -d /var/lib/ntopng &\n\nPID=$!\nwait \"$PID\"\nEOF\n\nchmod +x /mnt/server/start.sh\necho \"Installatie voltooid.\"\n",
+            "container": "docker:cli",
+            "entrypoint": "sh"
         }
     },
     "variables": [
