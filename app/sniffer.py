@@ -316,6 +316,63 @@ def parse_http_host(payload: bytes) -> str | None:
     return None
 
 
+def parse_dhcp_hostname(payload: bytes) -> tuple[str, str, str] | None:
+    """Extraheer (client_ip, mac, hostname) uit DHCP Option 12 (UDP 67/68)."""
+    if len(payload) < 244:
+        return None
+    if payload[236:240] != b"\x63\x82\x53\x63":
+        return None
+
+    htype = payload[1]
+    hlen = payload[2]
+    mac = ""
+    if htype == 1 and hlen == 6:
+        mac = ":".join(f"{b:02X}" for b in payload[28:34])
+
+    ciaddr = socket.inet_ntop(socket.AF_INET, payload[12:16])
+    yiaddr = socket.inet_ntop(socket.AF_INET, payload[16:20])
+    req_ip = ""
+    hostname = ""
+
+    pos = 240
+    end = len(payload)
+    while pos < end:
+        opt = payload[pos]
+        if opt == 0:
+            pos += 1
+            continue
+        if opt == 255:
+            break
+        if pos + 2 > end:
+            break
+        opt_len = payload[pos + 1]
+        val_start = pos + 2
+        val_end = val_start + opt_len
+        if val_end > end:
+            break
+        val = payload[val_start:val_end]
+        if opt == 12 and opt_len > 0:
+            raw_host = val.decode("utf-8", errors="ignore").strip().strip("\x00").strip(".")
+            clean_host = re.sub(r"[^a-zA-Z0-9._-]", "", raw_host)[:63]
+            if len(clean_host) >= 2:
+                hostname = clean_host
+        elif opt == 50 and opt_len == 4:
+            req_ip = socket.inet_ntop(socket.AF_INET, val)
+        pos = val_end
+
+    if not hostname:
+        return None
+
+    client_ip = ""
+    for candidate in (req_ip, ciaddr, yiaddr):
+        if candidate and candidate not in ("0.0.0.0", "255.255.255.255"):
+            client_ip = candidate
+            break
+    if not client_ip and not mac:
+        return None
+    return (client_ip, mac, hostname)
+
+
 def parse_ip_packet(raw: bytes, linktype: int = 1) -> dict[str, Any] | None:
     """Decodeer Ethernet/Linux-SLL/Raw PCAP frame naar IPv4/IPv6 + TCP/UDP velden."""
     if not raw:
@@ -411,11 +468,11 @@ class PacketSniffer:
     """Asynchrone BPF-gefilterde packet sniffer via tcpdump PCAP-stream."""
 
     PRIMARY_FILTER = (
-        "udp port 53 or udp port 5353 or udp port 1900 or udp port 123 "
+        "udp port 53 or udp port 5353 or udp port 67 or udp port 68 or udp port 1900 or udp port 123 "
         "or (tcp port 443 and tcp[((tcp[12:1] & 0xf0) >> 2):1] = 0x16) "
         "or tcp port 80 or tcp port 25565 or udp port 19132"
     )
-    FALLBACK_FILTER = "udp port 53 or udp port 5353 or udp port 1900 or tcp port 443 or tcp port 80"
+    FALLBACK_FILTER = "udp port 53 or udp port 5353 or udp port 67 or udp port 68 or udp port 1900 or tcp port 443 or tcp port 80"
 
     def __init__(
         self,
@@ -424,12 +481,14 @@ class PacketSniffer:
         event_queue: asyncio.Queue[dict[str, Any]],
         mdns_callback: Any = None,
         alert_engine: Any = None,
+        dns_bind_ip: str = "",
     ) -> None:
         self.settings = settings
         self.domain_cache = domain_cache
         self.event_queue = event_queue
         self.mdns_callback = mdns_callback
         self.alert_engine = alert_engine
+        self.dns_bind_ip = dns_bind_ip or ""
         self.running = False
         self.status_by_iface: dict[str, dict[str, Any]] = {}
         self._recent_dedupe: OrderedDict[tuple[str, str, str], float] = OrderedDict()
@@ -480,14 +539,30 @@ class PacketSniffer:
         domain = ""
         proto_tag = pkt["proto"]
 
+        # 0. DHCP Option 12 (automatische apparaatnamen van Windows/Telefoons/TV's)
+        if dst_port in (67, 68) or src_port in (67, 68):
+            dhcp_info = parse_dhcp_hostname(payload)
+            if dhcp_info and self.mdns_callback:
+                dhcp_ip, dhcp_mac, dhcp_host = dhcp_info
+                target_ip = dhcp_ip
+                if not target_ip and src_ip not in ("0.0.0.0", "255.255.255.255"):
+                    target_ip = src_ip
+                if target_ip:
+                    try:
+                        self.mdns_callback(target_ip, dhcp_host, dhcp_mac)
+                    except TypeError:
+                        self.mdns_callback(target_ip, dhcp_host)
+            return
+
         # 1. DNS of mDNS
-        if dst_port in (53, 5353) or src_port in (53, 5353):
+        dns_ports = {53, self.settings.dns_port}
+        if dst_port in dns_ports or src_port in dns_ports or dst_port == 5353 or src_port == 5353:
             questions, answers = parse_dns_packet(payload)
             for rname, rip in answers:
                 self.domain_cache.set(rip, rname)
                 if rname.endswith(".local") and self.mdns_callback:
                     host_clean = rname[:-6].split(".", 1)[0]
-                    if host_clean:
+                    if host_clean and len(host_clean) >= 2 and not host_clean.startswith("_"):
                         self.mdns_callback(rip, host_clean)
 
             if dst_port == 5353 or src_port == 5353:
@@ -495,9 +570,17 @@ class PacketSniffer:
                 domain = questions[0] if questions else ""
                 if domain.endswith(".local") and _is_local_zone(src_zone) and self.mdns_callback:
                     host_clean = domain[:-6].split(".", 1)[0]
-                    if host_clean and "_" not in host_clean:
+                    if host_clean and len(host_clean) >= 2 and "_" not in host_clean:
                         self.mdns_callback(src_ip, host_clean)
             else:
+                # Voorkom dubbele telling en foutieve toewijzing aan de server-IP wanneer de
+                # ingebouwde DNSForwarder LAN-queries doorstuurt naar 1.1.1.1/9.9.9.9.
+                if (
+                    self.settings.enable_dns_monitor
+                    and self.dns_bind_ip
+                    and (src_ip == self.dns_bind_ip or dst_ip == self.dns_bind_ip)
+                ):
+                    return
                 if not questions:
                     return
                 domain = questions[0]

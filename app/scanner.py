@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from .bandwidth import DockerMonitor
-from .config import Settings, classify_subnet
+from .config import Settings, classify_subnet, get_interface_ipv4
 from .database import Database
 from .oui_vendors import infer_device_type, lookup_vendor, normalize_mac
 
@@ -99,6 +99,104 @@ def _reverse_dns_via_gateway(ip_str: str, gateway_ip: str) -> str:
         return ""
     finally:
         sock.close()
+
+
+_NBSTAT_QUERY = (
+    b"\xa2\x48\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    b"\x20CK" + b"AA" * 15 + b"\x00"
+    b"\x00\x21\x00\x01"
+)
+
+
+def parse_nbstat_response(resp: bytes) -> str:
+    """Extraheer de NetBIOS-computernaam (Workstation/Server) uit een UDP/137 NBSTAT-antwoord."""
+    if len(resp) < 57:
+        return ""
+    pos = 12
+    # Sla de antwoord-naam over (label-reeks of compressiepointer)
+    while pos < len(resp) and resp[pos] != 0:
+        if (resp[pos] & 0xC0) == 0xC0:
+            pos += 2
+            break
+        pos += 1 + resp[pos]
+    else:
+        pos += 1
+    # Sla TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) over
+    pos += 10
+    if pos >= len(resp):
+        return ""
+    num_names = resp[pos]
+    pos += 1
+
+    fallback = ""
+    for _ in range(min(num_names, 64)):
+        if pos + 18 > len(resp):
+            break
+        raw_name = resp[pos : pos + 15]
+        suffix = resp[pos + 15]
+        flags = struct.unpack("!H", resp[pos + 16 : pos + 18])[0]
+        pos += 18
+        is_group = bool(flags & 0x8000)
+        if is_group:
+            continue
+        name = raw_name.decode("ascii", errors="ignore").strip()
+        if not name or name.startswith("__"):
+            continue
+        clean = re.sub(r"[^a-zA-Z0-9._-]", "", name)[:63]
+        if len(clean) < 2:
+            continue
+        if suffix == 0x00:
+            return clean
+        if suffix == 0x20 and not fallback:
+            fallback = clean
+    return fallback
+
+
+def _nbstat_hostname(ip_str: str) -> str:
+    """Vraag een Windows/Samba hostnaam op via NetBIOS Node Status (UDP/137, 250ms timeout)."""
+    try:
+        ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return ""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(0.25)
+    try:
+        sock.sendto(_NBSTAT_QUERY, (ip_str, 137))
+        resp, _ = sock.recvfrom(1024)
+        return parse_nbstat_response(resp)
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+
+
+def _get_local_hostname() -> str:
+    """Lees de echte hostnaam van de server (zonder random Docker container-ID's)."""
+    for path in ("/etc/hostname",):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+                if val and not re.fullmatch(r"[0-9a-f]{12}", val.lower()):
+                    return val[:63]
+        except OSError:
+            pass
+    try:
+        h = socket.gethostname().strip()
+        if h and not re.fullmatch(r"[0-9a-f]{12}", h.lower()):
+            return h[:63]
+    except OSError:
+        pass
+    return ""
+
+
+def _read_iface_mac(iface: str) -> str:
+    if not iface:
+        return ""
+    try:
+        with open(f"/sys/class/net/{iface}/address", "r", encoding="utf-8") as f:
+            return normalize_mac(f.read().strip())
+    except OSError:
+        return ""
 
 
 class NetworkScanner:
@@ -259,6 +357,23 @@ class NetworkScanner:
                     {"ip": gw_ip, "mac": "", "interface": self.settings.interface_1, "vendor": ""},
                 )
 
+        # Registreer het eigen IP van deze host-server (bijv. rw-server op 192.168.50.49)
+        host_ip = get_interface_ipv4(self.settings.interface_1)
+        local_host_name = _get_local_hostname()
+        if host_ip:
+            host_mac = _read_iface_mac(self.settings.interface_1)
+            discovered.setdefault(
+                host_ip,
+                {
+                    "ip": host_ip,
+                    "mac": host_mac,
+                    "interface": self.settings.interface_1,
+                    "vendor": lookup_vendor(host_mac) if host_mac else "",
+                },
+            )
+            if host_mac and not discovered[host_ip].get("mac"):
+                discovered[host_ip]["mac"] = host_mac
+
         ipv6_map = self._read_ipv6_by_mac()
         now = int(time.time())
         for ip, info in discovered.items():
@@ -269,8 +384,12 @@ class NetworkScanner:
                 vendor = lookup_vendor(mac)
 
             hostname = ""
-            if zone == "inner_lan":
+            if host_ip and ip == host_ip and local_host_name:
+                hostname = local_host_name
+            elif zone == "inner_lan":
                 hostname = _reverse_dns_via_gateway(ip, self.settings.inner_gateway)
+                if not hostname:
+                    hostname = _nbstat_hostname(ip)
             elif zone == "outer_nat":
                 hostname = _reverse_dns_via_gateway(ip, self.settings.outer_gateway)
 
@@ -279,7 +398,7 @@ class NetworkScanner:
             elif not hostname and ip == self.settings.outer_gateway:
                 hostname = "Modem / ISP Router"
 
-            dtype = infer_device_type(
+            dtype = "server" if (host_ip and ip == host_ip) else infer_device_type(
                 hostname=hostname,
                 vendor=vendor,
                 subnet_zone=zone,
@@ -287,6 +406,7 @@ class NetworkScanner:
                 inner_gateway=self.settings.inner_gateway,
                 outer_gateway=self.settings.outer_gateway,
             )
+            conn_type = "wired" if (host_ip and ip == host_ip) else ""
 
             prev_dev = existing_by_ip.get(ip)
             if self.alert_engine:
@@ -307,6 +427,7 @@ class NetworkScanner:
                 is_online=1,
                 now=now,
                 ipv6=ipv6_map.get(mac, ""),
+                connection_type=conn_type,
             )
 
         if self.docker_monitor and self.docker_monitor.containers:

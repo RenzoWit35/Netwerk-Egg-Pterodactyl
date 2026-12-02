@@ -1056,8 +1056,12 @@ class Database:
                 SELECT e.src_ip AS ip,
                        COUNT(*) AS cnt,
                        SUM(e.bytes) AS total_bytes,
+                       MIN(e.ts) AS first_seen,
                        MAX(e.ts) AS last_seen,
                        COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), e.src_ip) AS display_name,
+                       COALESCE(d.custom_name, '') AS custom_name,
+                       COALESCE(d.hostname, '') AS hostname,
+                       COALESCE(d.vendor, '') AS vendor,
                        COALESCE(d.device_type, 'unknown') AS device_type,
                        COALESCE(d.subnet_zone, 'inner_lan') AS subnet_zone,
                        COALESCE(d.subnet_label, 'Lokaal LAN') AS subnet_label
@@ -1121,7 +1125,9 @@ class Database:
         search: str | None = None,
         status: str | None = None,
     ) -> list[dict[str, Any]]:
-        since = int(time.time()) - 86400
+        now = int(time.time())
+        since = now - 86400
+        search_since = now - 604800
         clauses = ["1=1"]
         params: list[Any] = []
         if zone and zone != "all":
@@ -1133,9 +1139,17 @@ class Database:
         if search:
             like = f"%{search.strip().lower()}%"
             clauses.append(
-                "(LOWER(ip) LIKE ? OR LOWER(mac) LIKE ? OR LOWER(hostname) LIKE ? OR LOWER(custom_name) LIKE ? OR LOWER(vendor) LIKE ?)"
+                """(
+                    LOWER(ip) LIKE ? OR LOWER(mac) LIKE ? OR LOWER(hostname) LIKE ?
+                    OR LOWER(custom_name) LIKE ? OR LOWER(vendor) LIKE ? OR LOWER(notes) LIKE ?
+                    OR EXISTS (
+                        SELECT 1 FROM activity_events e
+                        WHERE e.src_ip = devices.ip AND e.ts >= ?
+                          AND (LOWER(e.app_name) LIKE ? OR LOWER(e.app_id) LIKE ? OR LOWER(e.domain) LIKE ?)
+                    )
+                )"""
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, search_since, like, like, like])
         where_sql = " AND ".join(clauses)
 
         with self._lock:
@@ -1160,6 +1174,16 @@ class Database:
                 (since,),
             ).fetchall()
 
+            last_app_rows = self._conn.execute(
+                """
+                SELECT src_ip, app_id, domain, MAX(ts) AS last_ts
+                FROM activity_events
+                WHERE ts >= ? AND is_noise = 0
+                GROUP BY src_ip
+                """,
+                (search_since,),
+            ).fetchall()
+
         apps_by_ip: dict[str, list[dict[str, Any]]] = {}
         for ar in app_rows:
             ip = ar["src_ip"]
@@ -1176,54 +1200,302 @@ class Database:
                 }
             )
 
+        last_app_by_ip: dict[str, dict[str, Any]] = {}
+        for lr in last_app_rows:
+            meta = APPS.get(lr["app_id"], APPS["other"])
+            last_app_by_ip[lr["src_ip"]] = {
+                "app_id": lr["app_id"],
+                "name": meta["name"],
+                "color": meta["color"],
+                "domain": lr["domain"] or "",
+                "ts": lr["last_ts"],
+            }
+
         out: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
             item["display_name"] = r["custom_name"] or r["hostname"] or r["ip"]
             item["status"] = r["status"] or ("online" if r["is_online"] else "offline")
             item["top_apps"] = apps_by_ip.get(r["ip"], [])
+            item["last_app"] = last_app_by_ip.get(r["ip"])
             out.append(item)
         return out
 
-    def get_device_detail(self, ip: str, window_seconds: int = 86400) -> dict[str, Any] | None:
+    def get_device_app_sessions(
+        self,
+        ip: str,
+        window_seconds: int = 86400,
+        hide_noise: bool = True,
+        gap_seconds: int = 900,
+    ) -> list[dict[str, Any]]:
+        """Groepeer echte activiteit van een apparaat per app in leesbare gebruikssessies."""
         since = int(time.time()) - max(60, int(window_seconds))
-        bucket_sec = max(60, int(window_seconds) // 24)
+        noise_sql = "AND is_noise = 0" if hide_noise else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT ts, app_id, app_name, category, is_noise, bytes, domain
+                FROM activity_events
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT 25000
+                """,
+                (ip, since),
+            ).fetchall()
+
+        per_app: dict[str, dict[str, Any]] = {}
+        for r in reversed(rows):
+            aid = r["app_id"]
+            ts = int(r["ts"])
+            b_size = int(r["bytes"] or 0)
+            dom = (r["domain"] or "").strip()
+            entry = per_app.get(aid)
+            if entry is None:
+                meta = APPS.get(aid, APPS["other"])
+                entry = {
+                    "app_id": aid,
+                    "name": meta["name"] if aid in APPS else (r["app_name"] or aid),
+                    "category": meta["category"] if aid in APPS else (r["category"] or "other"),
+                    "color": meta["color"],
+                    "is_noise": bool(r["is_noise"]),
+                    "event_count": 0,
+                    "total_bytes": 0,
+                    "first_ts": ts,
+                    "last_ts": ts,
+                    "sessions": [],
+                    "_domains": {},
+                }
+                per_app[aid] = entry
+
+            entry["event_count"] += 1
+            entry["total_bytes"] += b_size
+            if ts < entry["first_ts"]:
+                entry["first_ts"] = ts
+            if ts > entry["last_ts"]:
+                entry["last_ts"] = ts
+            if dom:
+                entry["_domains"][dom] = entry["_domains"].get(dom, 0) + 1
+
+            sess_list = entry["sessions"]
+            if not sess_list or (ts - sess_list[-1]["end_ts"]) > gap_seconds:
+                sess_list.append({"start_ts": ts, "end_ts": ts, "events": 1, "bytes": b_size})
+            else:
+                sess_list[-1]["end_ts"] = ts
+                sess_list[-1]["events"] += 1
+                sess_list[-1]["bytes"] += b_size
+
+        out: list[dict[str, Any]] = []
+        for entry in per_app.values():
+            dom_counts: dict[str, int] = entry.pop("_domains")
+            top_doms = sorted(dom_counts.items(), key=lambda x: (-x[1], x[0]))[:3]
+            entry["top_domains"] = [{"domain": d, "count": c} for d, c in top_doms]
+            entry["session_count"] = len(entry["sessions"])
+            entry["sessions"] = list(reversed(entry["sessions"]))[:8]
+            out.append(entry)
+
+        out.sort(key=lambda x: (-x["event_count"], -x["last_ts"]))
+        return out
+
+    def get_device_activity_search(
+        self,
+        ip: str,
+        window_seconds: int = 86400,
+        search: str = "",
+        app_id: str = "all",
+        source: str = "all",
+        hide_noise: bool = True,
+        bucket_start: int | None = None,
+        bucket_end: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Doorzoekbare, filterbare en gepagineerde activiteitenlog voor een specifieke client."""
+        clauses = ["src_ip = ?"]
+        params: list[Any] = [ip]
+        if bucket_start is not None and bucket_end is not None:
+            clauses.append("ts >= ? AND ts < ?")
+            params.extend([int(bucket_start), int(bucket_end)])
+        else:
+            since = int(time.time()) - max(60, int(window_seconds))
+            clauses.append("ts >= ?")
+            params.append(since)
+
+        if hide_noise:
+            clauses.append("is_noise = 0")
+        if app_id and app_id != "all":
+            clauses.append("app_id = ?")
+            params.append(app_id)
+        if source and source != "all":
+            if source == "sniffer":
+                clauses.append("source LIKE 'sniffer%'")
+            else:
+                clauses.append("source = ?")
+                params.append(source)
+        if search:
+            like = f"%{search.strip().lower()}%"
+            clauses.append(
+                "(LOWER(domain) LIKE ? OR LOWER(app_name) LIKE ? OR LOWER(app_id) LIKE ? OR LOWER(dst_ip) LIKE ? OR LOWER(proto) LIKE ? OR CAST(dst_port AS TEXT) LIKE ?)"
+            )
+            params.extend([like, like, like, like, like, like])
+
+        where_sql = " AND ".join(clauses)
+        eff_limit = min(500, max(1, int(limit)))
+        eff_offset = max(0, int(offset))
+
+        with self._lock:
+            total_filtered = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM activity_events WHERE {where_sql}",
+                params,
+            ).fetchone()["cnt"]
+            rows = self._conn.execute(
+                f"""
+                SELECT *
+                FROM activity_events
+                WHERE {where_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                params + [eff_limit, eff_offset],
+            ).fetchall()
+
+        events_out = []
+        for r in rows:
+            item = dict(r)
+            meta = APPS.get(r["app_id"], APPS["other"])
+            item["color"] = meta["color"]
+            events_out.append(item)
+        return {
+            "events": events_out,
+            "total_filtered": int(total_filtered or 0),
+            "limit": eff_limit,
+            "offset": eff_offset,
+        }
+
+    def get_device_dns_search(
+        self,
+        ip: str,
+        window_seconds: int = 86400,
+        search: str = "",
+        rcode: str = "all",
+        bucket_start: int | None = None,
+        bucket_end: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Doorzoekbare, filterbare en gepagineerde DNS-log voor een specifieke client."""
+        clauses = ["client_ip = ?"]
+        params: list[Any] = [ip]
+        if bucket_start is not None and bucket_end is not None:
+            clauses.append("ts >= ? AND ts < ?")
+            params.extend([int(bucket_start), int(bucket_end)])
+        else:
+            since = int(time.time()) - max(60, int(window_seconds))
+            clauses.append("ts >= ?")
+            params.append(since)
+
+        if rcode and rcode != "all":
+            if rcode == "FAILED":
+                clauses.append("rcode != 'NOERROR'")
+            else:
+                clauses.append("rcode = ?")
+                params.append(rcode)
+        if search:
+            like = f"%{search.strip().lower()}%"
+            clauses.append(
+                "(LOWER(domain) LIKE ? OR LOWER(response_summary) LIKE ? OR LOWER(qtype) LIKE ? OR LOWER(app_id) LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+
+        where_sql = " AND ".join(clauses)
+        eff_limit = min(500, max(1, int(limit)))
+        eff_offset = max(0, int(offset))
+
+        with self._lock:
+            total_filtered = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM dns_queries WHERE {where_sql}",
+                params,
+            ).fetchone()["cnt"]
+            rows = self._conn.execute(
+                f"""
+                SELECT *
+                FROM dns_queries
+                WHERE {where_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                params + [eff_limit, eff_offset],
+            ).fetchall()
+
+        queries_out = []
+        for r in rows:
+            item = dict(r)
+            meta = APPS.get(item.get("app_id") or "dns", APPS["dns"])
+            item["app_name"] = meta["name"]
+            item["color"] = meta["color"]
+            queries_out.append(item)
+        return {
+            "queries": queries_out,
+            "total_filtered": int(total_filtered or 0),
+            "limit": eff_limit,
+            "offset": eff_offset,
+        }
+
+    def get_device_detail(
+        self,
+        ip: str,
+        window_seconds: int = 86400,
+        hide_noise: bool = True,
+    ) -> dict[str, Any] | None:
+        since = int(time.time()) - max(60, int(window_seconds))
+        bucket_sec = max(300, int(window_seconds) // 24)
+        noise_sql = "AND is_noise = 0" if hide_noise else ""
         with self._lock:
             dev = self._conn.execute("SELECT * FROM devices WHERE ip = ?", (ip,)).fetchone()
             if dev is None:
                 return None
             top_apps = self._conn.execute(
-                """
+                f"""
                 SELECT app_id, MAX(app_name) AS app_name, MAX(category) AS category,
-                       COUNT(*) AS event_count, SUM(bytes) AS total_bytes, MAX(ts) AS last_seen
+                       COUNT(*) AS event_count, SUM(bytes) AS total_bytes,
+                       MIN(ts) AS first_seen, MAX(ts) AS last_seen
                 FROM activity_events
-                WHERE src_ip = ? AND ts >= ? AND is_noise = 0
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
                 GROUP BY app_id
                 ORDER BY event_count DESC
-                LIMIT 15
+                LIMIT 25
                 """,
                 (ip, since),
             ).fetchall()
             recent = self._conn.execute(
-                """
+                f"""
                 SELECT *
                 FROM activity_events
-                WHERE src_ip = ? AND ts >= ?
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
                 ORDER BY ts DESC, id DESC
                 LIMIT 50
                 """,
                 (ip, since),
             ).fetchall()
             timeline = self._conn.execute(
-                """
+                f"""
                 SELECT (ts / ?) * ? AS bucket_ts,
                        COUNT(*) AS events,
                        SUM(CASE WHEN direction = 'in' THEN bytes ELSE 0 END) AS bytes_in,
                        SUM(CASE WHEN direction != 'in' THEN bytes ELSE 0 END) AS bytes_out
                 FROM activity_events
-                WHERE src_ip = ? AND ts >= ?
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
                 GROUP BY bucket_ts
                 ORDER BY bucket_ts ASC
+                """,
+                (bucket_sec, bucket_sec, ip, since),
+            ).fetchall()
+            bucket_apps = self._conn.execute(
+                f"""
+                SELECT (ts / ?) * ? AS bucket_ts, app_id, COUNT(*) AS cnt
+                FROM activity_events
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
+                GROUP BY bucket_ts, app_id
+                ORDER BY bucket_ts ASC, cnt DESC
                 """,
                 (bucket_sec, bucket_sec, ip, since),
             ).fetchall()
@@ -1258,6 +1530,34 @@ class Database:
                 (ip,),
             ).fetchall()
 
+        dominant_by_bucket: dict[int, dict[str, Any]] = {}
+        for ba in bucket_apps:
+            bts = int(ba["bucket_ts"])
+            if bts not in dominant_by_bucket:
+                meta = APPS.get(ba["app_id"], APPS["other"])
+                dominant_by_bucket[bts] = {
+                    "app_id": ba["app_id"],
+                    "name": meta["name"],
+                    "color": meta["color"],
+                    "count": int(ba["cnt"]),
+                }
+
+        hourly_timeline = []
+        for t in timeline:
+            bts = int(t["bucket_ts"])
+            hourly_timeline.append(
+                {
+                    "bucket_ts": bts,
+                    "bucket_end": bts + bucket_sec,
+                    "events": int(t["events"]),
+                    "bytes_in": int(t["bytes_in"] or 0),
+                    "bytes_out": int(t["bytes_out"] or 0),
+                    "dominant_app": dominant_by_bucket.get(bts),
+                }
+            )
+
+        app_sessions = self.get_device_app_sessions(ip, window_seconds=window_seconds, hide_noise=hide_noise)
+
         dev_dict = dict(dev)
         dev_dict["display_name"] = dev["custom_name"] or dev["hostname"] or dev["ip"]
         dev_dict["status"] = dev["status"] or ("online" if dev["is_online"] else "offline")
@@ -1272,14 +1572,20 @@ class Database:
                     "color": meta["color"],
                     "event_count": r["event_count"],
                     "total_bytes": r["total_bytes"] or 0,
+                    "first_seen": r["first_seen"],
                     "last_seen": r["last_seen"],
                 }
             )
         return {
             "device": dev_dict,
             "top_apps": enriched_apps,
+            "app_sessions": app_sessions,
             "recent_events": [dict(r) for r in recent],
-            "traffic_timeline": [dict(r) for r in timeline],
+            "traffic_timeline": hourly_timeline,
+            "hourly_timeline": hourly_timeline,
+            "bucket_seconds": bucket_sec,
+            "window_seconds": window_seconds,
+            "hide_noise": hide_noise,
             "sessions": [dict(r) for r in sessions],
             "dns_queries": [dict(r) for r in dns_rows],
             "alerts": [dict(r) for r in alert_rows],

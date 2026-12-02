@@ -17,11 +17,12 @@ from pydantic import BaseModel
 from .alerts import AlertEngine
 from .app_catalog import list_catalog
 from .bandwidth import DockerMonitor, InterfaceMonitor
-from .config import Settings, classify_subnet, load_settings
+from .config import Settings, classify_subnet, load_settings, resolve_dns_bind_ip
 from .database import Database
 from .demo import get_demo_containers, get_demo_system, get_demo_topology, seed_demo_data
 from .dns_monitor import AdGuardSync, DNSForwarder
 from .health import NetworkHealthMonitor, SystemMonitor
+from .oui_vendors import infer_device_type, lookup_vendor, normalize_mac
 from .scanner import NetworkScanner
 from .sniffer import BoundedDomainCache, PacketSniffer
 from .topology import TopologyMonitor, run_speedtest_sync
@@ -82,6 +83,7 @@ class NetScopeRuntime:
             self.event_queue,
             mdns_callback=self._on_mdns_hostname,
             alert_engine=self.alert_engine,
+            dns_bind_ip=resolve_dns_bind_ip(settings) or "",
         )
         self.dns_forwarder = DNSForwarder(
             settings,
@@ -95,15 +97,28 @@ class NetScopeRuntime:
         self._tasks: list[asyncio.Task[Any]] = []
         self._running = False
 
-    def _on_mdns_hostname(self, ip: str, hostname: str) -> None:
+    def _on_mdns_hostname(self, ip: str, hostname: str, mac: str = "") -> None:
         if not ip or not hostname:
             return
         zone, zlabel = classify_subnet(ip, self.settings)
         if zone not in ("inner_lan", "outer_nat", "docker"):
             return
+        clean_mac = normalize_mac(mac) if mac else ""
+        vendor = lookup_vendor(clean_mac) if clean_mac else ""
+        dtype = infer_device_type(
+            hostname=hostname,
+            vendor=vendor,
+            subnet_zone=zone,
+            ip=ip,
+            inner_gateway=self.settings.inner_gateway,
+            outer_gateway=self.settings.outer_gateway,
+        )
         self.db.upsert_device(
             ip=ip,
+            mac=clean_mac,
             hostname=hostname,
+            vendor=vendor,
+            device_type=dtype,
             subnet_zone=zone,
             subnet_label=zlabel,
             is_online=1,
@@ -193,6 +208,8 @@ class NetScopeRuntime:
             }
         else:
             await self.dns_forwarder.start()
+            if self.dns_forwarder.status.get("bind_ip"):
+                self.sniffer.dns_bind_ip = str(self.dns_forwarder.status["bind_ip"])
             self._tasks.extend(
                 [
                     asyncio.create_task(self._event_writer_loop(), name="event_writer"),
@@ -319,12 +336,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/devices/{ip}")
-    async def device_detail(ip: str, window: int = Query(default=86400, ge=60, le=2592000)):
+    async def device_detail(
+        ip: str,
+        window: int = Query(default=86400, ge=60, le=2592000),
+        hide_noise: bool = Query(default=True),
+    ):
         rt = _rt()
-        res = await asyncio.to_thread(rt.db.get_device_detail, ip, window)
+        res = await asyncio.to_thread(rt.db.get_device_detail, ip, window, hide_noise)
         if res is None:
             raise HTTPException(status_code=404, detail="Apparaat niet gevonden")
         return res
+
+    @app.get("/api/devices/{ip}/activity")
+    async def device_activity(
+        ip: str,
+        window: int = Query(default=86400, ge=60, le=2592000),
+        search: str = Query(default=""),
+        app_id: str = Query(default="all"),
+        source: str = Query(default="all"),
+        hide_noise: bool = Query(default=True),
+        bucket_start: int | None = Query(default=None),
+        bucket_end: int | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ):
+        rt = _rt()
+        return await asyncio.to_thread(
+            rt.db.get_device_activity_search,
+            ip,
+            window,
+            search,
+            app_id,
+            source,
+            hide_noise,
+            bucket_start,
+            bucket_end,
+            limit,
+            offset,
+        )
+
+    @app.get("/api/devices/{ip}/dns")
+    async def device_dns(
+        ip: str,
+        window: int = Query(default=86400, ge=60, le=2592000),
+        search: str = Query(default=""),
+        rcode: str = Query(default="all"),
+        bucket_start: int | None = Query(default=None),
+        bucket_end: int | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ):
+        rt = _rt()
+        return await asyncio.to_thread(
+            rt.db.get_device_dns_search,
+            ip,
+            window,
+            search,
+            rcode,
+            bucket_start,
+            bucket_end,
+            limit,
+            offset,
+        )
 
     @app.patch("/api/devices/{ip}")
     async def patch_device(ip: str, body: DevicePatch):

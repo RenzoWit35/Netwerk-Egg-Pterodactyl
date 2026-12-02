@@ -252,7 +252,7 @@
             <div class="card-header">
               <h2 class="card-title" id="devicesTabTitle">Apparaten in het Netwerk</h2>
               <div class="controls">
-                <input type="search" class="control-input" id="deviceSearchInput" placeholder="Zoek naam, IP, MAC, merk..." />
+                <input type="search" class="control-input" id="deviceSearchInput" style="min-width:270px;" placeholder="Zoek naam, IP, MAC, merk of app (bijv. Netflix)..." />
               </div>
             </div>
             <div class="filter-bar">
@@ -276,9 +276,10 @@
                     <th>Status &amp; Naam</th>
                     <th>IP / Verbinding</th>
                     <th>Zone</th>
+                    <th>Laatst gebruikt</th>
                     <th>MAC / Fabrikant</th>
                     <th>Verkeer (↓ / ↑)</th>
-                    <th>Apps</th>
+                    <th>Top Apps</th>
                   </tr>
                 </thead>
                 <tbody id="devicesTableBody"></tbody>
@@ -547,6 +548,22 @@
       </div>
       <div id="drawerBody"></div>
     </aside>
+  </div>
+
+  <!-- Snel Hernoemen Modal -->
+  <div class="modal-backdrop" id="renameModalBackdrop">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="renameModalTitle">
+      <div class="card-header" style="margin-bottom:10px;">
+        <h3 class="card-title" id="renameModalTitle">Apparaat naam geven</h3>
+        <button class="btn btn-sm" id="renameModalClose" type="button">✕</button>
+      </div>
+      <div class="kpi-sub mono" id="renameModalIp" style="margin-bottom:10px;"></div>
+      <input type="text" class="control-input" id="renameModalInput" style="width:100%;margin-bottom:12px;" placeholder="Bijv. Game-PC Renzo, TV Woonkamer..." maxlength="64" />
+      <div class="controls" style="justify-content:flex-end;">
+        <button class="btn" id="renameModalCancel" type="button">Annuleren</button>
+        <button class="btn btn-primary" id="renameModalSave" type="button">Opslaan</button>
+      </div>
+    </div>
   </div>
 
   <script src="/static/icons.js"></script>

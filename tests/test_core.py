@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -20,7 +21,11 @@ from app.database import Database
 from app.health import SystemMonitor, parse_ping_stats
 from app.main import create_app
 from app.oui_vendors import infer_device_type, lookup_vendor, normalize_mac
+from app.scanner import parse_nbstat_response
 from app.sniffer import (
+    BoundedDomainCache,
+    PacketSniffer,
+    parse_dhcp_hostname,
     parse_dns_details,
     parse_dns_packet,
     parse_http_host,
@@ -410,3 +415,193 @@ def test_eggs_and_icons_consistency() -> None:
     defined_icons = set(re.findall(r"^\s{4}([a-z0-9_]+):", icons_js, flags=re.MULTILINE))
     missing = set(APPS.keys()) - defined_icons
     assert not missing, f"App-iconen ontbreken in icons.js: {missing}"
+
+
+def _build_dhcp_request(hostname: str, req_ip: str, mac_bytes: bytes) -> bytes:
+    header = bytearray(236)
+    header[0] = 1  # BOOTREQUEST
+    header[1] = 1  # Ethernet
+    header[2] = 6  # MAC len
+    header[28:34] = mac_bytes
+    cookie = b"\x63\x82\x53\x63"
+    host_b = hostname.encode("ascii")
+    opts = (
+        bytes([53, 1, 3])  # DHCP Request
+        + bytes([50, 4]) + socket.inet_aton(req_ip)
+        + bytes([12, len(host_b)]) + host_b
+        + b"\xff"
+    )
+    return bytes(header) + cookie + opts
+
+
+def test_dhcp_and_nbstat_hostname_parsers() -> None:
+    dhcp_pkt = _build_dhcp_request("DESKTOP-RENZO", "192.168.50.140", b"\xaa\xbb\xcc\xdd\xee\xff")
+    parsed = parse_dhcp_hostname(dhcp_pkt)
+    assert parsed == ("192.168.50.140", "AA:BB:CC:DD:EE:FF", "DESKTOP-RENZO")
+    assert parse_dhcp_hostname(b"too-short") is None
+
+    # Bouw een geldig UDP/137 NetBIOS NBSTAT-antwoord met een group-naam en een workstation-naam
+    nb_hdr = b"\xa2\x48\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+    nb_name = b"\x20CK" + b"AA" * 15 + b"\x00"
+    group_entry = b"WORKGROUP      " + b"\x00" + struct.pack("!H", 0x8400)
+    host_entry = b"DESKTOP-PC     " + b"\x00" + struct.pack("!H", 0x0400)
+    rdata = bytes([2]) + group_entry + host_entry
+    nb_resp = nb_hdr + nb_name + struct.pack("!HHIH", 0x0021, 0x0001, 0, len(rdata)) + rdata
+    assert parse_nbstat_response(nb_resp) == "DESKTOP-PC"
+
+
+def test_sniffer_ignores_dns_forwarder_self_traffic_and_parses_dhcp() -> None:
+    cfg = Settings(enable_dns_monitor=True)
+    cache = BoundedDomainCache()
+    q: asyncio.Queue = asyncio.Queue(maxsize=100)
+    learned: list[tuple[str, str, str]] = []
+
+    def on_host(ip: str, host: str, mac: str = "") -> None:
+        learned.append((ip, host, mac))
+
+    sniffer = PacketSniffer(cfg, cache, q, mdns_callback=on_host, dns_bind_ip="192.168.50.49")
+
+    # 1. Uitgaande doorgestuurde DNS-query vanaf de server (192.168.50.49 -> 1.1.1.1) mag NIET als event op de server belanden
+    dns_payload = _build_dns_response_with_pointer("api-global.netflix.com", "54.155.1.1")
+    self_pkt = _build_ipv4_udp("192.168.50.49", "1.1.1.1", 54321, 53, dns_payload)
+    sniffer._process_packet("enp2s0", self_pkt, linktype=101)
+    assert q.empty()
+    # A-record moet wel in de cache zijn opgeslagen voor TLS SNI-correlatie
+    assert cache.get("54.155.1.1") == "api-global.netflix.com"
+
+    # 2. Directe DNS-query van een ander apparaat naar externe DNS (8.8.8.8) wordt wel geregistreerd
+    client_pkt = _build_ipv4_udp("192.168.50.188", "8.8.8.8", 51111, 53, dns_payload)
+    sniffer._process_packet("enp2s0", client_pkt, linktype=101)
+    assert not q.empty()
+    ev = q.get_nowait()
+    assert ev["src_ip"] == "192.168.50.188" and ev["app_id"] == "netflix"
+
+    # 3. DHCP Option 12 leert hostnaam + MAC zonder ruis-event in de queue
+    dhcp_payload = _build_dhcp_request("GAME-PC", "192.168.50.77", b"\x10\x20\x30\x40\x50\x60")
+    dhcp_pkt = _build_ipv4_udp("0.0.0.0", "255.255.255.255", 68, 67, dhcp_payload)
+    sniffer._process_packet("enp2s0", dhcp_pkt, linktype=101)
+    assert q.empty()
+    assert learned == [("192.168.50.77", "GAME-PC", "10:20:30:40:50:60")]
+
+
+def test_per_client_sessions_timeline_and_search_apis(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=str(tmp_path / "client_search"),
+        demo_mode=False,
+        enable_dns_monitor=False,
+        monitor_docker=False,
+    )
+    app = create_app(cfg)
+    now = int(time.time())
+    with TestClient(app) as client:
+        db = app.state.rt.db
+        db.upsert_device(
+            ip="192.168.50.188",
+            mac="CC:6E:A4:11:22:33",
+            hostname="Samsung-TV",
+            vendor="Samsung",
+            device_type="tv",
+            now=now,
+        )
+        # Twee duidelijke Netflix-sessies (> 15 min uit elkaar) + recente YouTube-activiteit
+        db.record_events_batch(
+            [
+                {
+                    "ts": now - 7200,
+                    "src_ip": "192.168.50.188",
+                    "dst_ip": "54.155.1.1",
+                    "dst_port": 443,
+                    "proto": "TLS",
+                    "domain": "api-global.netflix.com",
+                    "app_id": "netflix",
+                    "bytes": 4096,
+                    "source": "dns",
+                },
+                {
+                    "ts": now - 7000,
+                    "src_ip": "192.168.50.188",
+                    "dst_ip": "54.155.1.1",
+                    "dst_port": 443,
+                    "proto": "TLS",
+                    "domain": "uiboot.netflix.com",
+                    "app_id": "netflix",
+                    "bytes": 2048,
+                    "source": "dns",
+                },
+                {
+                    "ts": now - 600,
+                    "src_ip": "192.168.50.188",
+                    "dst_ip": "54.155.1.2",
+                    "dst_port": 443,
+                    "proto": "TLS",
+                    "domain": "api-global.netflix.com",
+                    "app_id": "netflix",
+                    "bytes": 8192,
+                    "source": "dns",
+                },
+                {
+                    "ts": now - 60,
+                    "src_ip": "192.168.50.188",
+                    "dst_ip": "142.250.179.206",
+                    "dst_port": 443,
+                    "proto": "TLS",
+                    "domain": "www.youtube.com",
+                    "app_id": "youtube",
+                    "bytes": 1024,
+                    "source": "sniffer:enp2s0",
+                },
+            ]
+        )
+        db.record_dns_batch(
+            [
+                {
+                    "ts": now - 600,
+                    "client_ip": "192.168.50.188",
+                    "domain": "api-global.netflix.com",
+                    "qtype": "A",
+                    "rcode": "NOERROR",
+                    "response_ms": 8.4,
+                    "app_id": "netflix",
+                },
+                {
+                    "ts": now - 30,
+                    "client_ip": "192.168.50.188",
+                    "domain": "nonexistent.invalid",
+                    "qtype": "A",
+                    "rcode": "NXDOMAIN",
+                    "response_ms": 14.2,
+                    "app_id": "dns",
+                },
+            ]
+        )
+
+        # Apparaten zoeken op gebruikte app ("netflix") + last_app veld
+        devs_by_app = client.get("/api/devices?search=netflix").json()["devices"]
+        assert len(devs_by_app) == 1
+        assert devs_by_app[0]["ip"] == "192.168.50.188"
+        assert devs_by_app[0]["last_app"]["app_id"] == "youtube"
+
+        # Device detail met app_sessions en hourly_timeline
+        detail = client.get("/api/devices/192.168.50.188?window=86400").json()
+        nf = next(a for a in detail["app_sessions"] if a["app_id"] == "netflix")
+        assert nf["session_count"] == 2
+        assert len(nf["sessions"]) == 2
+        assert nf["top_domains"][0]["domain"] == "api-global.netflix.com"
+        assert len(detail["hourly_timeline"]) >= 2
+        assert detail["hourly_timeline"][0]["dominant_app"] is not None
+
+        # Per-client activity search met tekst, app_id en tijdslot
+        act_nf = client.get("/api/devices/192.168.50.188/activity?app_id=netflix").json()
+        assert act_nf["total_filtered"] == 3
+        act_uiboot = client.get("/api/devices/192.168.50.188/activity?search=uiboot").json()
+        assert act_uiboot["total_filtered"] == 1
+        act_slot = client.get(
+            f"/api/devices/192.168.50.188/activity?bucket_start={now - 700}&bucket_end={now - 500}"
+        ).json()
+        assert act_slot["total_filtered"] == 1 and act_slot["events"][0]["app_id"] == "netflix"
+
+        # Per-client DNS search
+        dns_nx = client.get("/api/devices/192.168.50.188/dns?rcode=NXDOMAIN").json()
+        assert dns_nx["total_filtered"] == 1 and dns_nx["queries"][0]["domain"] == "nonexistent.invalid"
+        dns_nf = client.get("/api/devices/192.168.50.188/dns?search=netflix").json()
+        assert dns_nf["total_filtered"] == 1

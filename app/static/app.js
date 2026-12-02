@@ -142,6 +142,22 @@
     alertStatus: "open",
     alertSeverity: "all",
     lastUpdateTs: 0,
+    lastDrawerAppId: null,
+    renameIp: "",
+    client: {
+      ip: "",
+      window: 86400,
+      logTab: "activity",
+      search: "",
+      appId: "all",
+      source: "all",
+      rcode: "all",
+      bucketStart: null,
+      bucketEnd: null,
+      offset: 0,
+      appSort: "recent",
+      lastDetail: null,
+    },
     bwChart: null,
     topoCanvas: null,
     ws: null,
@@ -158,6 +174,38 @@
   function fmtDateTime(ts) {
     if (!ts) return t("unavailable");
     return new Date(Number(ts) * 1000).toLocaleString(state.lang === "nl" ? "nl-NL" : "en-US");
+  }
+
+  function fmtShortHM(ts) {
+    if (!ts) return "-";
+    var d = new Date(Number(ts) * 1000);
+    return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+
+  function fmtShortDateTime(ts) {
+    if (!ts) return "-";
+    var d = new Date(Number(ts) * 1000);
+    var dd = String(d.getDate()).padStart(2, "0");
+    var mm = String(d.getMonth() + 1).padStart(2, "0");
+    return dd + "-" + mm + " " + fmtTimeFull(ts);
+  }
+
+  function fmtSessionRange(startTs, endTs) {
+    if (!startTs) return "-";
+    var sDate = new Date(Number(startTs) * 1000);
+    var now = new Date();
+    var sameDay =
+      sDate.getFullYear() === now.getFullYear() &&
+      sDate.getMonth() === now.getMonth() &&
+      sDate.getDate() === now.getDate();
+    var dayPrefix = sameDay
+      ? ""
+      : String(sDate.getDate()).padStart(2, "0") + "-" + String(sDate.getMonth() + 1).padStart(2, "0") + " ";
+    var startStr = fmtShortHM(startTs);
+    if (!endTs || Math.abs(Number(endTs) - Number(startTs)) < 60) {
+      return dayPrefix + startStr;
+    }
+    return dayPrefix + startStr + " – " + fmtShortHM(endTs);
   }
 
   function fmtDuration(sec) {
@@ -513,9 +561,17 @@
 
       var devsHtml = (data.top_devices || []).length
         ? data.top_devices.map(function (d) {
+            var curEditName = d.custom_name || (d.display_name !== d.ip ? d.display_name : "");
             return (
               '<div class="device-row" data-device-ip="' + esc(d.ip) + '">' +
-              "<span><strong>" + esc(d.display_name) + "</strong> <span class='mono kpi-sub'>" + esc(d.ip) + "</span> " + zoneBadge(d.subnet_zone, d.subnet_label) + "</span>" +
+              '<div class="device-left">' +
+              '<div class="device-icon-wrap">' + Icons.getDeviceIcon(d.device_type) + "</div>" +
+              "<div><div><strong>" + esc(d.display_name) + "</strong>" +
+              '<button type="button" class="icon-edit-btn" title="Naam geven" data-rename-ip="' + esc(d.ip) + '" data-rename-name="' + esc(curEditName) + '">✎</button> ' +
+              zoneBadge(d.subnet_zone, d.subnet_label) + "</div>" +
+              "<div class='kpi-sub mono'>" + esc(d.ip) + (d.vendor ? " • " + esc(d.vendor) : "") +
+              (d.last_seen ? " • Laatst: " + timeAgo(d.last_seen) + " geleden (" + fmtShortHM(d.last_seen) + ")" : "") +
+              "</div></div></div>" +
               "<span class='num'><strong>" + esc(d.cnt) + "</strong> events • " + fmtBytes(d.total_bytes) + "</span>" +
               "</div>"
             );
@@ -557,7 +613,51 @@
     }
   }
 
-  /* ---- Tab 3: Devices + Device Detail Page ---- */
+  /* ---- Tab 3: Devices + Per-Client Explorer ---- */
+  function openRenameModal(ip, currentName) {
+    state.renameIp = ip;
+    $("renameModalIp").textContent = "IP-adres: " + ip;
+    $("renameModalInput").value = currentName || "";
+    $("renameModalBackdrop").classList.add("open");
+    setTimeout(function () {
+      $("renameModalInput").focus();
+      $("renameModalInput").select();
+    }, 30);
+  }
+
+  function closeRenameModal() {
+    $("renameModalBackdrop").classList.remove("open");
+    state.renameIp = "";
+  }
+
+  async function saveRenameModal() {
+    if (!state.renameIp) return;
+    var targetIp = state.renameIp;
+    var newName = $("renameModalInput").value.trim();
+    try {
+      await api("/api/devices/" + encodeURIComponent(targetIp), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ custom_name: newName }),
+      });
+      closeRenameModal();
+      if ($("drawerBackdrop").classList.contains("open") && state.lastDrawerAppId) {
+        openQuickAppDrawer(state.lastDrawerAppId);
+      }
+      if (state.detailMode && state.detailMode.kind === "device" && state.detailMode.id === targetIp) {
+        openDeviceDetailPage(targetIp, true);
+      } else if (state.detailMode && state.detailMode.kind === "app") {
+        openAppDetailPage(state.detailMode.id);
+      } else if (state.tab === "devices") {
+        loadDevices();
+      } else if (state.tab === "overview") {
+        loadOverview();
+      }
+    } catch (err) {
+      console.error("saveRenameModal fout:", err);
+    }
+  }
+
   async function loadDevices() {
     try {
       var url =
@@ -569,42 +669,313 @@
       $("devicesTableBody").innerHTML = devs.length
         ? devs.map(function (d) {
             var mini = (d.top_apps || []).map(function (a) {
-              return '<span class="app-icon-sm" title="' + esc(a.name) + '">' + Icons.getAppIcon(a.app_id, a.name, a.color) + "</span>";
+              return '<span class="app-icon-sm" title="' + esc(a.name) + ' (' + esc(a.count) + ')">' + Icons.getAppIcon(a.app_id, a.name, a.color) + "</span>";
             }).join("");
+            var curEditName = d.custom_name || (d.display_name !== d.ip ? d.display_name : "");
+            var lastAppHtml = d.last_app
+              ? '<div class="last-app-cell">' +
+                '<span class="app-icon-sm">' + Icons.getAppIcon(d.last_app.app_id, d.last_app.name, d.last_app.color) + "</span>" +
+                '<div><div style="font-weight:600;font-size:12px;">' + esc(d.last_app.name) + "</div>" +
+                '<div class="kpi-sub">' + timeAgo(d.last_app.ts) + " geleden (" + fmtShortHM(d.last_app.ts) + ")</div></div></div>"
+              : '<span class="kpi-sub">-</span>';
             return (
               '<tr style="cursor:pointer;" data-device-ip="' + esc(d.ip) + '">' +
               '<td><div style="display:flex;align-items:center;gap:10px;">' +
               '<div class="device-icon-wrap">' + Icons.getDeviceIcon(d.device_type) + "</div>" +
-              '<div><div style="font-weight:600;">' + statusBadge(d.status) + " " + esc(d.display_name) + "</div>" +
-              '<div class="kpi-sub">' + esc(d.device_type) + " • " + timeAgo(d.last_seen) + " geleden</div></div></div></td>" +
+              '<div><div style="font-weight:600;">' + statusBadge(d.status) + " " + esc(d.display_name) +
+              '<button type="button" class="icon-edit-btn" title="Naam geven" data-rename-ip="' + esc(d.ip) + '" data-rename-name="' + esc(curEditName) + '">✎</button>' +
+              "</div>" +
+              '<div class="kpi-sub">' + esc(d.device_type) + " • gezien " + timeAgo(d.last_seen) + " geleden</div></div></div></td>" +
               '<td class="mono"><div>' + esc(d.ip) + '</div><div class="kpi-sub">' + esc(d.connection_type !== "unknown" ? d.connection_type : "LAN") + "</div></td>" +
               "<td>" + zoneBadge(d.subnet_zone, d.subnet_label) + "</td>" +
+              "<td>" + lastAppHtml + "</td>" +
               '<td><div class="mono">' + esc(d.mac || "-") + '</div><div class="kpi-sub">' + esc(d.vendor || "-") + "</div></td>" +
               '<td class="num">↓ ' + fmtBytes(d.bytes_in || 0) + "<br><span class='kpi-sub'>↑ " + fmtBytes(d.bytes_out || 0) + "</span></td>" +
               '<td><div class="device-apps-mini">' + (mini || '<span class="kpi-sub">-</span>') + "</div></td>" +
               "</tr>"
             );
           }).join("")
-        : '<tr><td colspan="6" class="empty-state">' + esc(t("noData")) + "</td></tr>";
+        : '<tr><td colspan="7" class="empty-state">' + esc(t("noData")) + "</td></tr>";
     } catch (err) {
       console.error("loadDevices fout:", err);
     }
   }
 
-  async function openDeviceDetailPage(ip) {
+  function renderClientAppSessions(appSessions) {
+    var container = $("clientAppSessionsList");
+    if (!container) return;
+    if (!appSessions || !appSessions.length) {
+      container.innerHTML = '<div class="empty-state">Geen app-activiteit gevonden in dit tijdvak. Probeer een langer tijdvak (bijv. 7 dagen) of zet systeemruis uit.</div>';
+      return;
+    }
+    var sorted = appSessions.slice().sort(function (a, b) {
+      if (state.client.appSort === "recent") {
+        return (b.last_ts || 0) - (a.last_ts || 0) || (b.event_count || 0) - (a.event_count || 0);
+      }
+      return (b.event_count || 0) - (a.event_count || 0) || (b.last_ts || 0) - (a.last_ts || 0);
+    });
+
+    container.innerHTML =
+      '<div class="client-app-list">' +
+      sorted.map(function (a) {
+        var sessBadges = (a.sessions || []).slice(0, 6).map(function (s) {
+          var label = fmtSessionRange(s.start_ts, s.end_ts);
+          var tip = "Klik om log te filteren op " + a.name + " (" + label + " — " + s.events + " events)";
+          return (
+            '<button type="button" class="session-pill num" title="' + esc(tip) + '"' +
+            ' data-client-session-app="' + esc(a.app_id) + '"' +
+            ' data-client-session-start="' + esc(s.start_ts) + '"' +
+            ' data-client-session-end="' + esc(Number(s.end_ts) + 60) + '">' +
+            "🕒 " + esc(label) + "</button>"
+          );
+        }).join("");
+        var extraSess = (a.session_count || 0) > 6
+          ? '<span class="kpi-sub">+' + esc(a.session_count - 6) + " eerder</span>"
+          : "";
+        var domsHtml = (a.top_domains || []).length
+          ? '<div class="domain-tags mono">' + a.top_domains.map(function (dm) {
+              return "<span>" + esc(dm.domain) + " (" + esc(dm.count) + ")</span>";
+            }).join(" • ") + "</div>"
+          : "";
+
+        return (
+          '<div class="client-app-row">' +
+          '<div class="client-app-main">' +
+          '<div class="app-icon-box">' + Icons.getAppIcon(a.app_id, a.name, a.color) + "</div>" +
+          '<div class="client-app-info">' +
+          '<div class="client-app-head">' +
+          '<strong style="font-size:14px;">' + esc(a.name) + "</strong>" +
+          '<span class="pill" style="padding:1px 7px;font-size:10.5px;">' + esc(a.category || "other") + "</span>" +
+          '<span class="kpi-sub num">Laatst: <strong>' + timeAgo(a.last_ts) + " geleden</strong> (" + fmtShortHM(a.last_ts) + ")</span>" +
+          "</div>" +
+          '<div class="session-badges">' + sessBadges + extraSess + "</div>" +
+          domsHtml +
+          "</div></div>" +
+          '<div class="client-app-right">' +
+          '<div class="num" style="text-align:right;"><strong>' + esc(a.event_count) + '</strong> events <span class="kpi-sub">• ' + fmtBytes(a.total_bytes || 0) + "</span></div>" +
+          '<div class="controls">' +
+          '<button type="button" class="btn btn-sm" data-client-filter-app="' + esc(a.app_id) + '">Filter log ↓</button>' +
+          "</div></div></div>"
+        );
+      }).join("") +
+      "</div>";
+  }
+
+  function renderClientTimeline(timeline) {
+    var wrap = $("clientTimelineWrap");
+    if (!wrap) return;
+    if (!timeline || !timeline.length) {
+      wrap.innerHTML = '<div class="kpi-sub">Geen tijdlijn-activiteit in dit tijdvak.</div>';
+      return;
+    }
+    var maxEv = Math.max.apply(null, timeline.map(function (b) { return b.events || 1; }));
+    var bars = timeline.map(function (b) {
+      var hPct = Math.max(10, Math.round(((b.events || 0) / maxEv) * 100));
+      var isSelected = state.client.bucketStart === b.bucket_ts && state.client.bucketEnd === b.bucket_end;
+      var domName = b.dominant_app ? b.dominant_app.name : "Activiteit";
+      var barColor = (b.dominant_app && b.dominant_app.color) ? b.dominant_app.color : "var(--accent)";
+      var slotLabel = fmtSessionRange(b.bucket_ts, b.bucket_end);
+      var tip = slotLabel + " • " + b.events + " events • Meest: " + domName + " • ↓ " + fmtBytes(b.bytes_in || 0) + " / ↑ " + fmtBytes(b.bytes_out || 0) + " (klik om te filteren)";
+      return (
+        '<button type="button" class="timeline-bar' + (isSelected ? " active" : "") + '"' +
+        ' style="height:' + hPct + "%;border-top-color:" + esc(barColor) + ';"' +
+        ' title="' + esc(tip) + '"' +
+        ' data-bucket-start="' + esc(b.bucket_ts) + '"' +
+        ' data-bucket-end="' + esc(b.bucket_end) + '"></button>'
+      );
+    }).join("");
+
+    var firstLbl = fmtSessionRange(timeline[0].bucket_ts, timeline[0].bucket_ts);
+    var midIdx = Math.floor(timeline.length / 2);
+    var midLbl = timeline.length > 2 ? fmtSessionRange(timeline[midIdx].bucket_ts, timeline[midIdx].bucket_ts) : "";
+    var lastLbl = fmtSessionRange(timeline[timeline.length - 1].bucket_ts, timeline[timeline.length - 1].bucket_end);
+
+    wrap.innerHTML =
+      '<div class="timeline-bars">' + bars + "</div>" +
+      '<div class="timeline-axis mono"><span>' + esc(firstLbl) + "</span><span>" + esc(midLbl) + "</span><span>" + esc(lastLbl) + "</span></div>";
+  }
+
+  function renderClientActiveChips() {
+    var box = $("clientActiveFilterChips");
+    if (!box) return;
+    var chips = [];
+    if (state.client.appId && state.client.appId !== "all") {
+      var foundApp = (state.client.lastDetail && state.client.lastDetail.app_sessions || []).find(function (a) {
+        return a.app_id === state.client.appId;
+      });
+      var appLabel = foundApp ? foundApp.name : state.client.appId;
+      chips.push('<button type="button" class="filter-chip-active" id="clearClientAppChip">App: ' + esc(appLabel) + " ✕</button>");
+    }
+    if (state.client.bucketStart !== null && state.client.bucketEnd !== null) {
+      chips.push(
+        '<button type="button" class="filter-chip-active" id="clearClientTimeChip">🕒 ' +
+        esc(fmtSessionRange(state.client.bucketStart, state.client.bucketEnd)) + " ✕</button>"
+      );
+    }
+    if (state.client.search) {
+      chips.push('<button type="button" class="filter-chip-active" id="clearClientSearchChip">Zoek: "' + esc(state.client.search) + '" ✕</button>');
+    }
+    box.innerHTML = chips.join(" ");
+    if ($("clearClientAppChip")) {
+      $("clearClientAppChip").addEventListener("click", function () {
+        state.client.appId = "all";
+        state.client.offset = 0;
+        if ($("clientLogAppSelect")) $("clientLogAppSelect").value = "all";
+        loadClientLogs();
+      });
+    }
+    if ($("clearClientTimeChip")) {
+      $("clearClientTimeChip").addEventListener("click", function () {
+        state.client.bucketStart = null;
+        state.client.bucketEnd = null;
+        state.client.offset = 0;
+        if (state.client.lastDetail) renderClientTimeline(state.client.lastDetail.hourly_timeline || []);
+        loadClientLogs();
+      });
+    }
+    if ($("clearClientSearchChip")) {
+      $("clearClientSearchChip").addEventListener("click", function () {
+        state.client.search = "";
+        state.client.offset = 0;
+        if ($("clientLogSearch")) $("clientLogSearch").value = "";
+        loadClientLogs();
+      });
+    }
+  }
+
+  async function loadClientLogs() {
+    var ip = state.client.ip;
+    if (!ip || !$("clientLogBody")) return;
+    renderClientActiveChips();
+    var limit = 50;
+    try {
+      var common =
+        "window=" + state.client.window +
+        "&search=" + encodeURIComponent(state.client.search) +
+        "&limit=" + limit +
+        "&offset=" + state.client.offset;
+      if (state.client.bucketStart !== null && state.client.bucketEnd !== null) {
+        common += "&bucket_start=" + state.client.bucketStart + "&bucket_end=" + state.client.bucketEnd;
+      }
+
+      if (state.client.logTab === "activity") {
+        var url =
+          "/api/devices/" + encodeURIComponent(ip) + "/activity?" + common +
+          "&app_id=" + encodeURIComponent(state.client.appId) +
+          "&source=" + encodeURIComponent(state.client.source) +
+          "&hide_noise=" + state.hideNoise;
+        var data = await api(url);
+        var events = data.events || [];
+        $("clientLogHead").innerHTML = "<tr><th>Datum &amp; Tijd</th><th>Applicatie</th><th>Domein / Doel</th><th>Protocol / Poort</th><th>Volume</th><th>Bron</th></tr>";
+        $("clientLogBody").innerHTML = events.length
+          ? events.map(function (ev) {
+              return (
+                "<tr>" +
+                '<td class="mono num" style="white-space:nowrap;">' + fmtShortDateTime(ev.ts) + "</td>" +
+                '<td><div style="display:flex;align-items:center;gap:7px;">' +
+                '<span class="app-icon-sm">' + Icons.getAppIcon(ev.app_id, ev.app_name, ev.color) + "</span>" +
+                "<strong>" + esc(ev.app_name) + "</strong></div></td>" +
+                '<td class="mono">' + esc(ev.domain || ev.dst_ip || "-") + "</td>" +
+                '<td class="mono">' + esc(ev.proto || "-") + (ev.dst_port ? ":" + esc(ev.dst_port) : "") + "</td>" +
+                '<td class="num">' + fmtBytes(ev.bytes || 0) + "</td>" +
+                '<td><span class="pill" style="padding:2px 8px;">' + esc(ev.source) + "</span></td>" +
+                "</tr>"
+              );
+            }).join("")
+          : '<tr><td colspan="6" class="empty-state">Geen activiteit gevonden voor deze filters.</td></tr>';
+        var totalA = data.total_filtered || 0;
+        $("clientLogPageInfo").textContent = totalA
+          ? (state.client.offset + 1) + "–" + Math.min(totalA, state.client.offset + events.length) + " van " + totalA + " events"
+          : "0 resultaten";
+        $("clientLogPrevBtn").disabled = state.client.offset <= 0;
+        $("clientLogNextBtn").disabled = (state.client.offset + events.length) >= totalA;
+      } else {
+        var dnsUrl =
+          "/api/devices/" + encodeURIComponent(ip) + "/dns?" + common +
+          "&rcode=" + encodeURIComponent(state.client.rcode);
+        var dnsData = await api(dnsUrl);
+        var queries = dnsData.queries || [];
+        $("clientLogHead").innerHTML = "<tr><th>Datum &amp; Tijd</th><th>Domein</th><th>App</th><th>Type</th><th>Antwoord</th><th>ms</th><th>Status</th></tr>";
+        $("clientLogBody").innerHTML = queries.length
+          ? queries.map(function (q) {
+              var stCls = q.rcode === "NOERROR" ? "st-online" : q.rcode === "NXDOMAIN" ? "st-recently_disconnected" : "st-offline";
+              return (
+                "<tr>" +
+                '<td class="mono num" style="white-space:nowrap;">' + fmtShortDateTime(q.ts) + "</td>" +
+                '<td class="mono">' + esc(q.domain) + "</td>" +
+                '<td><span class="app-icon-sm" style="margin-right:5px;">' + Icons.getAppIcon(q.app_id, q.app_name, q.color) + "</span>" + esc(q.app_name) + "</td>" +
+                '<td class="mono">' + esc(q.qtype) + "</td>" +
+                '<td class="mono">' + esc(q.response_summary || "-") + (q.cached ? " (cache)" : "") + "</td>" +
+                '<td class="num">' + (q.response_ms !== null && q.response_ms !== undefined ? esc(q.response_ms) + " ms" : "-") + "</td>" +
+                '<td><span class="status-badge ' + stCls + '">' + esc(q.rcode) + "</span></td>" +
+                "</tr>"
+              );
+            }).join("")
+          : '<tr><td colspan="7" class="empty-state">Geen DNS-queries gevonden voor deze filters.</td></tr>';
+        var totalD = dnsData.total_filtered || 0;
+        $("clientLogPageInfo").textContent = totalD
+          ? (state.client.offset + 1) + "–" + Math.min(totalD, state.client.offset + queries.length) + " van " + totalD + " DNS-queries"
+          : "0 resultaten";
+        $("clientLogPrevBtn").disabled = state.client.offset <= 0;
+        $("clientLogNextBtn").disabled = (state.client.offset + queries.length) >= totalD;
+      }
+    } catch (err) {
+      console.error("loadClientLogs fout:", err);
+    }
+  }
+
+  async function openDeviceDetailPage(ip, preserveFilters) {
     state.tab = "devices";
     state.detailMode = { kind: "device", id: ip };
+    if (!preserveFilters || state.client.ip !== ip) {
+      state.client.ip = ip;
+      state.client.logTab = "activity";
+      state.client.search = "";
+      state.client.appId = "all";
+      state.client.source = "all";
+      state.client.rcode = "all";
+      state.client.bucketStart = null;
+      state.client.bucketEnd = null;
+      state.client.offset = 0;
+    }
     document.querySelectorAll(".tab-panel").forEach(function (el) {
       el.classList.toggle("active", el.id === "tab-device-detail");
     });
     try {
-      var data = await api("/api/devices/" + encodeURIComponent(ip));
+      var data = await api(
+        "/api/devices/" + encodeURIComponent(ip) +
+        "?window=" + state.client.window +
+        "&hide_noise=" + state.hideNoise
+      );
+      state.client.lastDetail = data;
       var d = data.device;
+      var appSessions = data.app_sessions || [];
+      var hourly = data.hourly_timeline || [];
       updateBreadcrumb(d.display_name);
+
+      var totalWindowEvents = appSessions.reduce(function (acc, x) { return acc + (x.event_count || 0); }, 0);
+      var lastActiveTs = appSessions.length
+        ? Math.max.apply(null, appSessions.map(function (x) { return x.last_ts || 0; }))
+        : d.last_seen;
 
       var typeOptions = DEVICE_TYPES.map(function (pair) {
         return '<option value="' + esc(pair[0]) + '"' + (d.device_type === pair[0] ? " selected" : "") + ">" + esc(pair[1]) + "</option>";
       }).join("");
+
+      var winOptions = [
+        [3600, "1 uur"],
+        [21600, "6 uur"],
+        [86400, "24 uur"],
+        [604800, "7 dagen"],
+        [2592000, "30 dagen"],
+      ].map(function (p) {
+        return '<option value="' + p[0] + '"' + (state.client.window === p[0] ? " selected" : "") + ">" + p[1] + "</option>";
+      }).join("");
+
+      var appFilterOptions = '<option value="all">Alle apps (' + appSessions.length + ")</option>" +
+        appSessions.map(function (a) {
+          return '<option value="' + esc(a.app_id) + '"' + (state.client.appId === a.app_id ? " selected" : "") + ">" + esc(a.name) + " (" + esc(a.event_count) + ")</option>";
+        }).join("");
 
       var metaFields = [
         ["Hostnaam", d.hostname || t("unavailable")],
@@ -613,75 +984,130 @@
         ["MAC-adres", d.mac || t("unavailable")],
         ["Fabrikant", d.vendor || t("unavailable")],
         ["Verbindingstype", (d.connection_type && d.connection_type !== "unknown") ? d.connection_type : t("unavailable")],
-        ["Wi-Fi SSID / AP", t("unavailable") + " (vereist router API)"],
-        ["Link-snelheid / Switch", t("unavailable")],
-        ["Besturingssysteem", t("unavailable")],
-        ["IP-toewijzing", t("unavailable")],
         ["Eerst gezien", fmtDateTime(d.first_seen)],
         ["Laatst gezien", fmtDateTime(d.last_seen)],
         ["Online duur", fmtDuration(d.online_seconds || 0)],
         ["Download / Upload", "↓ " + fmtBytes(d.bytes_in || 0) + " / ↑ " + fmtBytes(d.bytes_out || 0)],
       ];
-
       var metaHtml = metaFields.map(function (m) {
         return '<div class="meta-cell"><div class="meta-k">' + esc(m[0]) + '</div><div class="meta-v mono">' + esc(m[1]) + "</div></div>";
       }).join("");
 
-      var timeline = data.traffic_timeline || [];
-      var maxEv = timeline.length ? Math.max.apply(null, timeline.map(function (x) { return x.events || 1; })) : 1;
-      var barsHtml = timeline.length
-        ? '<div class="mini-bars">' + timeline.map(function (b) {
-            var hPct = Math.max(8, Math.round(((b.events || 0) / maxEv) * 100));
-            return '<div class="mini-bar-col" style="height:' + hPct + '%;" title="' + esc(fmtTimeFull(b.bucket_ts) + ": ↓ " + fmtBytes(b.bytes_in) + " / ↑ " + fmtBytes(b.bytes_out)) + '"></div>';
-          }).join("") + "</div>"
-        : '<div class="kpi-sub">Geen verkeershistorie in dit venster.</div>';
-
-      var appsHtml = (data.top_apps || []).length
-        ? '<div class="apps-grid">' + data.top_apps.map(function (a) {
-            return renderAppCard({ app_id: a.app_id, name: a.name, color: a.color, event_count: a.event_count, device_count: 1, total_bytes: a.total_bytes }, data.top_apps[0].event_count || 1);
-          }).join("") + "</div>"
-        : '<div class="kpi-sub">Nog geen applicaties waargenomen voor dit apparaat.</div>';
-
-      var dnsHtml = (data.dns_queries || []).length
-        ? "<table><thead><tr><th>Tijd</th><th>Domein</th><th>Type</th><th>Status</th><th>ms</th></tr></thead><tbody>" +
-          data.dns_queries.slice(0, 15).map(function (q) {
-            return "<tr><td class='mono num'>" + fmtTimeFull(q.ts) + "</td><td class='mono'>" + esc(q.domain) + "</td><td class='mono'>" + esc(q.qtype) + "</td><td>" + esc(q.rcode) + "</td><td class='num'>" + (q.response_ms !== null ? esc(q.response_ms) : "-") + "</td></tr>";
-          }).join("") + "</tbody></table>"
-        : '<div class="kpi-sub">Nog geen DNS-queries gelogd voor dit apparaat.</div>';
-
       var sessHtml = (data.sessions || []).length
-        ? data.sessions.slice(0, 12).map(function (s) {
+        ? data.sessions.slice(0, 15).map(function (s) {
             return "<div style='display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);'><span><strong>" + esc(s.event_type) + "</strong> — <span class='kpi-sub'>" + esc(s.details) + "</span></span><span class='mono kpi-sub'>" + fmtDateTime(s.ts) + "</span></div>";
           }).join("")
         : '<div class="kpi-sub">Geen verbindingsgebeurtenissen.</div>';
 
+      var alertsHtml = (data.alerts || []).length
+        ? data.alerts.map(renderAlertCardCompact).join("")
+        : "";
+
       $("deviceDetailPage").innerHTML =
+        // 0. Header + Inline Rename + KPI Summary
         '<div class="card">' +
         '<div class="card-header">' +
         '<div style="display:flex;align-items:center;gap:12px;">' +
-        '<div class="device-icon-wrap" style="width:40px;height:40px;">' + Icons.getDeviceIcon(d.device_type) + "</div>" +
-        '<div><h2 class="card-title" style="font-size:17px;">' + esc(d.display_name) + " " + statusBadge(d.status) + " " + zoneBadge(d.subnet_zone, d.subnet_label) + "</h2><div class='kpi-sub mono'>" + esc(d.ip) + "</div></div>" +
+        '<div class="device-icon-wrap" style="width:42px;height:42px;">' + Icons.getDeviceIcon(d.device_type) + "</div>" +
+        '<div><h2 class="card-title" style="font-size:17px;">' + esc(d.display_name) + " " + statusBadge(d.status) + " " + zoneBadge(d.subnet_zone, d.subnet_label) + "</h2>" +
+        '<div class="kpi-sub mono">' + esc(d.ip) + (d.vendor ? " • " + esc(d.vendor) : "") + (d.mac ? " • " + esc(d.mac) : "") + "</div></div>" +
         "</div>" +
+        '<div class="controls">' +
+        '<select class="control-select" id="clientWindowSelect" title="Tijdvak">' + winOptions + "</select>" +
         '<button type="button" class="btn" id="backToDevicesBtn">← Terug naar Apparaten</button>' +
-        "</div>" +
+        "</div></div>" +
         '<div class="form-row">' +
-        '<input type="text" class="control-input" id="pageDevName" style="flex:1;min-width:180px;" placeholder="Eigen naam..." value="' + esc(d.custom_name || "") + '" />' +
+        '<input type="text" class="control-input" id="pageDevName" style="flex:1;min-width:170px;" placeholder="Eigen naam (bijv. Game-PC Renzo)..." value="' + esc(d.custom_name || "") + '" />' +
         '<select class="control-select" id="pageDevType">' + typeOptions + "</select>" +
-        '<input type="text" class="control-input" id="pageDevNotes" style="flex:1;min-width:180px;" placeholder="Notitie..." value="' + esc(d.notes || "") + '" />' +
+        '<input type="text" class="control-input" id="pageDevNotes" style="flex:1;min-width:160px;" placeholder="Notitie..." value="' + esc(d.notes || "") + '" />' +
         '<button type="button" class="btn btn-primary" id="savePageDevBtn">' + esc(t("save")) + "</button>" +
         '<span class="kpi-sub" id="savePageDevMsg"></span>' +
         "</div>" +
-        '<div class="meta-grid" style="margin-top:12px;">' + metaHtml + "</div>" +
-        '<h3 style="margin:14px 0 4px;font-size:13px;">Verkeerstijdlijn</h3>' +
-        barsHtml +
+        '<div class="kpi-grid" style="margin-bottom:0;margin-top:8px;">' +
+        '<div class="kpi-card"><div class="kpi-label">Gebruikte Apps</div><div class="kpi-value num" style="font-size:18px;">' + esc(appSessions.length) + "</div></div>" +
+        '<div class="kpi-card"><div class="kpi-label">Events in tijdvak</div><div class="kpi-value num" style="font-size:18px;">' + esc(totalWindowEvents) + "</div></div>" +
+        '<div class="kpi-card"><div class="kpi-label">Totaal Verkeer</div><div class="kpi-value num" style="font-size:16px;">↓ ' + fmtBytes(d.bytes_in || 0) + " / ↑ " + fmtBytes(d.bytes_out || 0) + "</div></div>" +
+        '<div class="kpi-card"><div class="kpi-label">Laatst Actief</div><div class="kpi-value num" style="font-size:15px;">' + (lastActiveTs ? timeAgo(lastActiveTs) + " geleden" : "-") + '</div><div class="kpi-sub mono">' + (lastActiveTs ? fmtShortDateTime(lastActiveTs) : "") + "</div></div>" +
+        "</div></div>" +
+
+        // 1. Wat gebruikt dit apparaat & wanneer?
+        '<div class="card">' +
+        '<div class="card-header">' +
+        '<div><h2 class="card-title">Wat gebruikt dit apparaat &amp; wanneer?</h2>' +
+        '<div class="kpi-sub">Klik op een tijdsblok (🕒) of "Filter log ↓" om exact te zien wat er toen gebeurde</div></div>' +
+        '<div class="filter-pills" id="clientAppSortPills">' +
+        '<button type="button" class="chip ' + (state.client.appSort === "recent" ? "active" : "") + '" data-clientsort="recent">Laatst gebruikt</button>' +
+        '<button type="button" class="chip ' + (state.client.appSort === "events" ? "active" : "") + '" data-clientsort="events">Meest gebruikt</button>' +
+        "</div></div>" +
+        '<div id="clientAppSessionsList"></div>' +
         "</div>" +
-        '<div class="card"><div class="card-header"><h2 class="card-title">Gebruikte Applicaties</h2></div>' + appsHtml + "</div>" +
-        '<div class="two-col-equal">' +
-        '<div class="card" style="margin-bottom:0;"><div class="card-header"><h2 class="card-title">Recente DNS-activiteit</h2></div><div class="table-wrap">' + dnsHtml + "</div></div>" +
-        '<div class="card" style="margin-bottom:0;"><div class="card-header"><h2 class="card-title">Verbindingshistorie</h2></div>' + sessHtml + "</div>" +
-        "</div>";
+
+        // 2. Klikbare Tijdlijn ("Wanneer actief?")
+        '<div class="card">' +
+        '<div class="card-header">' +
+        '<div><h2 class="card-title">Wanneer actief? (Klik op een balk om dat tijdvak te bekijken)</h2>' +
+        '<div class="kpi-sub">Balkkleur toont de meest gebruikte app op dat moment • Klik opnieuw om het filter te wissen</div></div>' +
+        "</div>" +
+        '<div id="clientTimelineWrap"></div>' +
+        "</div>" +
+
+        // 3. Doorzoekbare Client-Activiteit & DNS-log
+        '<div class="card" id="clientLogSection">' +
+        '<div class="card-header">' +
+        '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">' +
+        '<h2 class="card-title">Zoeken binnen dit apparaat</h2>' +
+        '<div class="filter-pills" id="clientLogTabs">' +
+        '<button type="button" class="chip ' + (state.client.logTab === "activity" ? "active" : "") + '" data-clienttab="activity">Alle Activiteit</button>' +
+        '<button type="button" class="chip ' + (state.client.logTab === "dns" ? "active" : "") + '" data-clienttab="dns">DNS Queries</button>' +
+        "</div></div>" +
+        '<div class="controls">' +
+        '<input type="search" class="control-input" id="clientLogSearch" style="min-width:230px;" placeholder="Zoek domein, app, IP of poort..." value="' + esc(state.client.search) + '" />' +
+        '<select class="control-select" id="clientLogAppSelect" style="' + (state.client.logTab === "activity" ? "" : "display:none;") + '">' + appFilterOptions + "</select>" +
+        '<select class="control-select" id="clientLogSourceSelect" style="' + (state.client.logTab === "activity" ? "" : "display:none;") + '">' +
+        '<option value="all"' + (state.client.source === "all" ? " selected" : "") + ">Alle bronnen</option>" +
+        '<option value="dns"' + (state.client.source === "dns" ? " selected" : "") + ">LAN DNS-monitor</option>" +
+        '<option value="sniffer"' + (state.client.source === "sniffer" ? " selected" : "") + ">Packet Sniffer</option>" +
+        '<option value="adguard"' + (state.client.source === "adguard" ? " selected" : "") + ">AdGuard Home</option>" +
+        "</select>" +
+        '<select class="control-select" id="clientLogRcodeSelect" style="' + (state.client.logTab === "dns" ? "" : "display:none;") + '">' +
+        '<option value="all"' + (state.client.rcode === "all" ? " selected" : "") + ">Alle statussen</option>" +
+        '<option value="NOERROR"' + (state.client.rcode === "NOERROR" ? " selected" : "") + ">NOERROR (OK)</option>" +
+        '<option value="NXDOMAIN"' + (state.client.rcode === "NXDOMAIN" ? " selected" : "") + ">NXDOMAIN</option>" +
+        '<option value="BLOCKED"' + (state.client.rcode === "BLOCKED" ? " selected" : "") + ">Geblokkeerd</option>" +
+        '<option value="FAILED"' + (state.client.rcode === "FAILED" ? " selected" : "") + ">Mislukt</option>" +
+        "</select>" +
+        "</div></div>" +
+        '<div id="clientActiveFilterChips" class="filter-bar" style="margin-bottom:8px;"></div>' +
+        '<div class="table-wrap"><table><thead id="clientLogHead"></thead><tbody id="clientLogBody"></tbody></table></div>' +
+        '<div class="card-header" style="margin-top:10px;margin-bottom:0;">' +
+        '<span class="kpi-sub" id="clientLogPageInfo"></span>' +
+        '<div class="controls">' +
+        '<button type="button" class="btn btn-sm" id="clientLogPrevBtn">← Vorige</button>' +
+        '<button type="button" class="btn btn-sm" id="clientLogNextBtn">Volgende →</button>' +
+        "</div></div></div>" +
+
+        // 4. Technische Apparaatgegevens & Verbindingshistorie (inklapbaar)
+        '<details class="card collapsible-card" style="margin-bottom:0;">' +
+        '<summary><span>Technische Apparaatgegevens &amp; Verbindingshistorie</span><span class="kpi-sub">Klik om uit te klappen ▾</span></summary>' +
+        '<div class="meta-grid" style="margin-top:12px;">' + metaHtml + "</div>" +
+        (alertsHtml ? '<h3 style="margin:14px 0 8px;font-size:13px;">Meldingen voor dit apparaat</h3>' + alertsHtml : "") +
+        '<h3 style="margin:14px 0 6px;font-size:13px;">Verbindingshistorie</h3>' +
+        sessHtml +
+        "</details>";
+
+      renderClientAppSessions(appSessions);
+      renderClientTimeline(hourly);
+      loadClientLogs();
 
       $("backToDevicesBtn").addEventListener("click", function () { switchTab("devices"); });
+      $("clientWindowSelect").addEventListener("change", function (e) {
+        state.client.window = Number(e.target.value) || 86400;
+        state.client.bucketStart = null;
+        state.client.bucketEnd = null;
+        state.client.offset = 0;
+        openDeviceDetailPage(ip, true);
+      });
+
       $("savePageDevBtn").addEventListener("click", async function () {
         await api("/api/devices/" + encodeURIComponent(ip), {
           method: "PATCH",
@@ -693,6 +1119,109 @@
           }),
         });
         $("savePageDevMsg").textContent = t("saved");
+        openDeviceDetailPage(ip, true);
+      });
+
+      $("clientAppSortPills").addEventListener("click", function (e) {
+        var chip = e.target.closest("[data-clientsort]");
+        if (!chip) return;
+        state.client.appSort = chip.getAttribute("data-clientsort");
+        $("clientAppSortPills").querySelectorAll(".chip").forEach(function (c) {
+          c.classList.toggle("active", c === chip);
+        });
+        renderClientAppSessions(appSessions);
+      });
+
+      $("clientAppSessionsList").addEventListener("click", function (e) {
+        var sessBtn = e.target.closest("[data-client-session-app]");
+        if (sessBtn) {
+          state.client.logTab = "activity";
+          state.client.appId = sessBtn.getAttribute("data-client-session-app");
+          state.client.bucketStart = Number(sessBtn.getAttribute("data-client-session-start"));
+          state.client.bucketEnd = Number(sessBtn.getAttribute("data-client-session-end"));
+          state.client.offset = 0;
+          syncClientLogControls();
+          loadClientLogs();
+          $("clientLogSection").scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
+        var filterBtn = e.target.closest("[data-client-filter-app]");
+        if (filterBtn) {
+          state.client.logTab = "activity";
+          state.client.appId = filterBtn.getAttribute("data-client-filter-app");
+          state.client.bucketStart = null;
+          state.client.bucketEnd = null;
+          state.client.offset = 0;
+          syncClientLogControls();
+          renderClientTimeline(hourly);
+          loadClientLogs();
+          $("clientLogSection").scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+
+      $("clientTimelineWrap").addEventListener("click", function (e) {
+        var bar = e.target.closest("[data-bucket-start]");
+        if (!bar) return;
+        var bs = Number(bar.getAttribute("data-bucket-start"));
+        var be = Number(bar.getAttribute("data-bucket-end"));
+        if (state.client.bucketStart === bs && state.client.bucketEnd === be) {
+          state.client.bucketStart = null;
+          state.client.bucketEnd = null;
+        } else {
+          state.client.bucketStart = bs;
+          state.client.bucketEnd = be;
+        }
+        state.client.offset = 0;
+        renderClientTimeline(hourly);
+        loadClientLogs();
+      });
+
+      function syncClientLogControls() {
+        $("clientLogTabs").querySelectorAll(".chip").forEach(function (c) {
+          c.classList.toggle("active", c.getAttribute("data-clienttab") === state.client.logTab);
+        });
+        $("clientLogAppSelect").style.display = state.client.logTab === "activity" ? "" : "none";
+        $("clientLogSourceSelect").style.display = state.client.logTab === "activity" ? "" : "none";
+        $("clientLogRcodeSelect").style.display = state.client.logTab === "dns" ? "" : "none";
+        $("clientLogAppSelect").value = state.client.appId;
+      }
+
+      $("clientLogTabs").addEventListener("click", function (e) {
+        var chip = e.target.closest("[data-clienttab]");
+        if (!chip) return;
+        state.client.logTab = chip.getAttribute("data-clienttab");
+        state.client.offset = 0;
+        syncClientLogControls();
+        loadClientLogs();
+      });
+
+      $("clientLogSearch").addEventListener("input", function (e) {
+        state.client.search = e.target.value;
+        state.client.offset = 0;
+        loadClientLogs();
+      });
+      $("clientLogAppSelect").addEventListener("change", function (e) {
+        state.client.appId = e.target.value;
+        state.client.offset = 0;
+        loadClientLogs();
+      });
+      $("clientLogSourceSelect").addEventListener("change", function (e) {
+        state.client.source = e.target.value;
+        state.client.offset = 0;
+        loadClientLogs();
+      });
+      $("clientLogRcodeSelect").addEventListener("change", function (e) {
+        state.client.rcode = e.target.value;
+        state.client.offset = 0;
+        loadClientLogs();
+      });
+      $("clientLogPrevBtn").addEventListener("click", function () {
+        state.client.offset = Math.max(0, state.client.offset - 50);
+        loadClientLogs();
+      });
+      $("clientLogNextBtn").addEventListener("click", function () {
+        state.client.offset += 50;
+        loadClientLogs();
       });
     } catch (err) {
       console.error("openDeviceDetailPage fout:", err);
@@ -1037,10 +1566,12 @@
   /* ---- Quick-Peek Drawer ---- */
   function closeDrawer() {
     $("drawerBackdrop").classList.remove("open");
+    state.lastDrawerAppId = null;
   }
 
   async function openQuickAppDrawer(appId) {
     try {
+      state.lastDrawerAppId = appId;
       var data = await api("/api/apps/" + encodeURIComponent(appId) + "?window=" + state.appWindow);
       var app = data.app || { id: appId, name: appId, color: "#475569", category: "other" };
       var sum = data.summary || {};
@@ -1053,9 +1584,22 @@
         "<div class='kpi-card'><div class='kpi-label'>Events</div><div class='kpi-value num' style='font-size:17px;'>" + esc(sum.event_count || 0) + "</div></div>" +
         "<div class='kpi-card'><div class='kpi-label'>Apparaten</div><div class='kpi-value num' style='font-size:17px;'>" + esc(sum.device_count || 0) + "</div></div>" +
         "<div class='kpi-card'><div class='kpi-label'>Volume</div><div class='kpi-value num' style='font-size:17px;'>" + fmtBytes(sum.total_bytes || 0) + "</div></div></div>" +
-        "<h4 style='margin:12px 0 6px;'>Apparaten</h4>" +
-        ((data.top_devices || []).slice(0, 8).map(function (d) {
-          return "<div style='display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);cursor:pointer;' data-device-ip='" + esc(d.ip) + "'><span><strong>" + esc(d.display_name) + "</strong> <span class='mono kpi-sub'>" + esc(d.ip) + "</span></span><strong class='num'>" + esc(d.cnt) + "</strong></div>";
+        "<h4 style='margin:12px 0 6px;'>Apparaten (klik voor tijdlijn &amp; zoeken)</h4>" +
+        ((data.top_devices || []).slice(0, 10).map(function (d) {
+          var curEditName = d.custom_name || (d.display_name !== d.ip ? d.display_name : "");
+          return (
+            "<div class='drawer-dev-row' data-device-ip='" + esc(d.ip) + "'>" +
+            "<div style='display:flex;align-items:center;gap:9px;min-width:0;'>" +
+            "<div class='device-icon-wrap' style='width:28px;height:28px;'>" + Icons.getDeviceIcon(d.device_type) + "</div>" +
+            "<div style='min-width:0;'>" +
+            "<div><strong>" + esc(d.display_name) + "</strong>" +
+            "<button type='button' class='icon-edit-btn' title='Naam geven' data-rename-ip='" + esc(d.ip) + "' data-rename-name='" + esc(curEditName) + "'>✎</button></div>" +
+            "<div class='kpi-sub mono'>" + esc(d.ip) + (d.vendor ? " • " + esc(d.vendor) : "") + "</div>" +
+            (d.last_seen ? "<div class='kpi-sub'>🕒 Laatst: " + timeAgo(d.last_seen) + " geleden (" + fmtShortHM(d.last_seen) + ")</div>" : "") +
+            "</div></div>" +
+            "<div class='num' style='text-align:right;flex-shrink:0;'><strong>" + esc(d.cnt) + "</strong><div class='kpi-sub'>" + fmtBytes(d.total_bytes || 0) + "</div></div>" +
+            "</div>"
+          );
         }).join("") || "<div class='kpi-sub'>Geen apparaten</div>") +
         "<h4 style='margin:14px 0 6px;'>Domeinen</h4>" +
         ((data.top_domains || []).slice(0, 8).map(function (d) {
@@ -1154,7 +1698,8 @@
 
     $("noiseToggle").addEventListener("change", function (e) {
       state.hideNoise = e.target.checked;
-      if (state.tab === "overview") loadOverview();
+      if (state.detailMode && state.detailMode.kind === "device") openDeviceDetailPage(state.detailMode.id, true);
+      else if (state.tab === "overview") loadOverview();
       else if (state.tab === "apps" && !state.detailMode) loadApps();
       else if (state.tab === "activity" && state.actView === "live") loadActivity();
     });
@@ -1266,6 +1811,15 @@
 
     // Globale click-delegatie
     document.body.addEventListener("click", function (e) {
+      var renameBtn = e.target.closest("[data-rename-ip]");
+      if (renameBtn) {
+        e.stopPropagation();
+        openRenameModal(
+          renameBtn.getAttribute("data-rename-ip"),
+          renameBtn.getAttribute("data-rename-name") || ""
+        );
+        return;
+      }
       var alertBtn = e.target.closest("[data-alert-id]");
       if (alertBtn) {
         var aid = alertBtn.getAttribute("data-alert-id");
@@ -1311,10 +1865,24 @@
       if (e.target === $("drawerBackdrop")) closeDrawer();
     });
 
+    $("renameModalClose").addEventListener("click", closeRenameModal);
+    $("renameModalCancel").addEventListener("click", closeRenameModal);
+    $("renameModalSave").addEventListener("click", saveRenameModal);
+    $("renameModalBackdrop").addEventListener("click", function (e) {
+      if (e.target === $("renameModalBackdrop")) closeRenameModal();
+    });
+    $("renameModalInput").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveRenameModal();
+      }
+    });
+
     // Toetsenbordnavigatie
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
-        if ($("drawerBackdrop").classList.contains("open")) closeDrawer();
+        if ($("renameModalBackdrop").classList.contains("open")) closeRenameModal();
+        else if ($("drawerBackdrop").classList.contains("open")) closeDrawer();
         else if (state.bwChart && state.bwChart.lockedIdx !== null) state.bwChart.unlock();
         else if (state.detailMode) switchTab(state.tab);
       } else if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName)) {
