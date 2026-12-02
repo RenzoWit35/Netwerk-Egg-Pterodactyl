@@ -7,59 +7,62 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Linker Zijbalk (UniFi-stijl) -->
+  <div class="app-shell" id="appShell">
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+    <!-- Linker Zijbalk (UniFi-stijl, inklapbaar naar icon-rail op desktop) -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-brand">
         <div class="brand-logo">NS</div>
-        <div>
+        <div class="brand-text">
           <div class="brand-title">NetScope</div>
           <div class="brand-sub" id="brandSub">Gratis Netwerk &amp; DPI Platform</div>
         </div>
+        <button type="button" class="btn btn-sm sidebar-toggle-btn" id="sidebarToggleBtn" title="Zijbalk in-/uitklappen">‹</button>
       </div>
 
       <div class="nav-groups" id="sidebarNav">
         <div class="nav-group-label" data-i18n="grpMonitoring">Monitoring</div>
-        <button type="button" class="nav-item active" data-tab="overview">
+        <button type="button" class="nav-item active" data-tab="overview" title="Overzicht">
           <span class="nav-icon" data-icon="overview"></span>
-          <span data-i18n="navOverview">Overzicht</span>
+          <span class="nav-label" data-i18n="navOverview">Overzicht</span>
         </button>
-        <button type="button" class="nav-item" data-tab="apps">
+        <button type="button" class="nav-item" data-tab="apps" title="Applicaties">
           <span class="nav-icon" data-icon="apps"></span>
-          <span data-i18n="navApps">Applicaties</span>
+          <span class="nav-label" data-i18n="navApps">Applicaties</span>
         </button>
-        <button type="button" class="nav-item" data-tab="devices">
+        <button type="button" class="nav-item" data-tab="devices" title="Apparaten">
           <span class="nav-icon" data-icon="devices"></span>
-          <span data-i18n="navDevices">Apparaten</span>
+          <span class="nav-label" data-i18n="navDevices">Apparaten</span>
         </button>
-        <button type="button" class="nav-item" data-tab="topology">
+        <button type="button" class="nav-item" data-tab="topology" title="Netwerkkaart">
           <span class="nav-icon" data-icon="topology"></span>
-          <span data-i18n="navTopology">Netwerkkaart</span>
+          <span class="nav-label" data-i18n="navTopology">Netwerkkaart</span>
         </button>
 
         <div class="nav-group-label" data-i18n="grpInvestigation">Onderzoek</div>
-        <button type="button" class="nav-item" data-tab="dns">
+        <button type="button" class="nav-item" data-tab="dns" title="DNS Analytics">
           <span class="nav-icon" data-icon="dns"></span>
-          <span data-i18n="navDns">DNS Analytics</span>
+          <span class="nav-label" data-i18n="navDns">DNS Analytics</span>
         </button>
-        <button type="button" class="nav-item" data-tab="activity">
+        <button type="button" class="nav-item" data-tab="activity" title="Live Activiteit">
           <span class="nav-icon" data-icon="activity"></span>
-          <span data-i18n="navActivity">Live Activiteit</span>
+          <span class="nav-label" data-i18n="navActivity">Live Activiteit</span>
         </button>
-        <button type="button" class="nav-item" data-tab="security">
+        <button type="button" class="nav-item" data-tab="security" title="Beveiliging">
           <span class="nav-icon" data-icon="security"></span>
-          <span data-i18n="navSecurity">Beveiliging</span>
+          <span class="nav-label" data-i18n="navSecurity">Beveiliging</span>
           <span class="nav-badge num" id="sidebarAlertBadge" style="display:none;">0</span>
         </button>
 
         <div class="nav-group-label" data-i18n="grpSystem">Systeem</div>
-        <button type="button" class="nav-item" data-tab="pterodactyl">
+        <button type="button" class="nav-item" data-tab="pterodactyl" title="Pterodactyl &amp; Systeem">
           <span class="nav-icon" data-icon="docker"></span>
-          <span data-i18n="navPtero">Pterodactyl</span>
+          <span class="nav-label" data-i18n="navPtero">Pterodactyl</span>
         </button>
-        <button type="button" class="nav-item" data-tab="settings">
+        <button type="button" class="nav-item" data-tab="settings" title="Instellingen &amp; Diagnose">
           <span class="nav-icon" data-icon="settings"></span>
-          <span data-i18n="navSettings">Instellingen</span>
+          <span class="nav-label" data-i18n="navSettings">Instellingen</span>
         </button>
       </div>
 
@@ -69,7 +72,7 @@
       </div>
     </aside>
 
-    <!-- Hoofdruimte -->
+    <!-- Hoofdruimte (Fluid breedbeeld tot 3200px) -->
     <div class="workspace">
       <header class="topbar">
         <div class="topbar-inner">
@@ -117,22 +120,27 @@
             <button class="btn btn-primary" type="button" id="goSettingsBtn">Router-uitleg bekijken</button>
           </div>
 
-          <!-- KPI-kaarten -->
+          <!-- KPI-kaarten met live sparklines & echte uitsplitsing -->
           <div class="kpi-grid">
             <div class="kpi-card">
-              <div class="kpi-label" id="kpiSpeedLabel">Live Netwerksnelheid</div>
-              <div class="kpi-value num" id="kpiSpeedVal">↓ 0 bps</div>
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div>
+                  <div class="kpi-label" id="kpiSpeedLabel">Live Netwerksnelheid</div>
+                  <div class="kpi-value num" id="kpiSpeedVal">↓ 0 bps</div>
+                </div>
+                <div id="kpiSpeedSpark" style="width:84px;height:28px;flex-shrink:0;"></div>
+              </div>
               <div class="kpi-sub num" id="kpiSpeedSub">Upload: 0 bps • Piek: 0 bps</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label" id="kpiDevicesLabel">Online Apparaten</div>
               <div class="kpi-value num" id="kpiDevicesVal">0 / 0</div>
-              <div class="kpi-sub" id="kpiDevicesSub">Lokaal LAN + Modem NAT + Docker</div>
+              <div class="kpi-sub num" id="kpiDevicesSub">Lokaal LAN • Modem NAT • Docker</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label" id="kpiAppsLabel">Herkende Applicaties</div>
               <div class="kpi-value num" id="kpiAppsVal">0</div>
-              <div class="kpi-sub num" id="kpiAppsSub">Zonder betaalmuur</div>
+              <div class="kpi-sub num" id="kpiAppsSub">Volume: 0 B</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label" id="kpiEventsLabel">Verwerkte Verkeer-Events</div>
@@ -141,43 +149,60 @@
             </div>
           </div>
 
-          <!-- Compacte Network Health Strip -->
+          <!-- Compacte Network Health & Collector Strip -->
           <div class="health-strip" id="healthStrip"></div>
 
-          <!-- Geavanceerde Bandbreedtegrafiek -->
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title" id="bwChartTitle">Bandbreedte-verloop &amp; Onderzoek</h2>
-                <div class="kpi-sub" id="bwLegend">
-                  <span style="color:var(--emerald);">■ Download (RX)</span> &nbsp;
-                  <span style="color:var(--accent);">■ Upload (TX)</span> &nbsp;•&nbsp;
-                  <span>Sleep op grafiek om te zoomen • Klik om datapunt vast te zetten</span>
+          <!-- Top Analytics Row: Bandbreedte + Categorie-verdeling naast elkaar op ultrawide -->
+          <div class="overview-top-grid">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title" id="bwChartTitle">Bandbreedte-verloop &amp; Onderzoek</h2>
+                  <div class="kpi-sub" id="bwLegend">
+                    <span style="color:var(--emerald);">■ Download (RX)</span> &nbsp;
+                    <span style="color:var(--accent);">■ Upload (TX)</span> &nbsp;•&nbsp;
+                    <span>Sleep om te zoomen • Klik om datapunt vast te zetten</span>
+                  </div>
+                </div>
+                <div class="controls">
+                  <button type="button" class="btn btn-sm" id="bwResetZoomBtn" style="display:none;">Reset zoom</button>
+                  <select class="control-select" id="bwIfaceSelect">
+                    <option value="all">Primaire interface (All)</option>
+                  </select>
+                  <select class="control-select" id="bwWindowSelect">
+                    <option value="60">1 min</option>
+                    <option value="900">15 min</option>
+                    <option value="3600" selected>1 uur</option>
+                    <option value="21600">6 uur</option>
+                    <option value="86400">24 uur</option>
+                    <option value="604800">7 dagen</option>
+                    <option value="2592000">30 dagen</option>
+                  </select>
                 </div>
               </div>
-              <div class="controls">
-                <button type="button" class="btn btn-sm" id="bwResetZoomBtn" style="display:none;">Reset zoom</button>
-                <select class="control-select" id="bwIfaceSelect">
-                  <option value="all">Primaire interface (All)</option>
-                </select>
-                <select class="control-select" id="bwWindowSelect">
-                  <option value="60">1 min</option>
-                  <option value="900">15 min</option>
-                  <option value="3600" selected>1 uur</option>
-                  <option value="86400">24 uur</option>
-                  <option value="604800">7 dagen</option>
-                  <option value="2592000">30 dagen</option>
-                </select>
+              <div class="bw-stats-strip" id="bwStatsStrip"></div>
+              <div class="chart-wrap">
+                <canvas id="bwCanvas"></canvas>
+                <div class="chart-tooltip" id="bwTooltip"></div>
               </div>
             </div>
-            <div class="chart-wrap">
-              <canvas id="bwCanvas"></canvas>
-              <div class="chart-tooltip" id="bwTooltip"></div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Categorie-verdeling</h2>
+                  <div class="kpi-sub">Klik op een categorie om apps te filteren</div>
+                </div>
+                <button class="btn btn-sm" type="button" id="overviewDnsBtn">DNS →</button>
+              </div>
+              <div id="overviewDonut"></div>
+              <div id="overviewCollectorStrip" style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);"></div>
             </div>
           </div>
 
-          <div class="two-col">
-            <div class="card">
+          <!-- Bottom 3-Column Bento Grid: Top Apps | Actieve Apparaten | Recente Meldingen -->
+          <div class="overview-bottom-grid">
+            <div class="card" style="margin-bottom:0;">
               <div class="card-header">
                 <h2 class="card-title" id="topAppsTitle">Top Applicaties</h2>
                 <button class="btn btn-sm" type="button" id="seeAllAppsBtn">Alle apps →</button>
@@ -185,59 +210,77 @@
               <div class="apps-grid" id="overviewTopApps"></div>
             </div>
 
-            <div>
-              <div class="card">
-                <div class="card-header">
-                  <h2 class="card-title" id="topDevicesTitle">Actieve Apparaten</h2>
-                  <button class="btn btn-sm" type="button" id="seeAllDevicesBtn">Alle apparaten →</button>
-                </div>
-                <div id="overviewTopDevices"></div>
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <h2 class="card-title" id="topDevicesTitle">Actieve Apparaten</h2>
+                <button class="btn btn-sm" type="button" id="seeAllDevicesBtn">Alle apparaten →</button>
               </div>
+              <div id="overviewTopDevices"></div>
+            </div>
 
-              <div class="card">
-                <div class="card-header">
-                  <h2 class="card-title">Categorie-verdeling</h2>
-                </div>
-                <div id="overviewDonut"></div>
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <h2 class="card-title">Recente Meldingen</h2>
+                <button class="btn btn-sm" type="button" id="seeAllAlertsBtn">Alle meldingen →</button>
               </div>
+              <div id="overviewAlertSummary" class="filter-pills" style="margin-bottom:10px;"></div>
+              <div id="overviewAlerts"></div>
             </div>
-          </div>
-
-          <div class="card" style="margin-bottom:0;">
-            <div class="card-header">
-              <h2 class="card-title">Recente Meldingen &amp; Status</h2>
-              <button class="btn btn-sm" type="button" id="seeAllAlertsBtn">Alle meldingen →</button>
-            </div>
-            <div id="overviewAlerts"></div>
           </div>
         </section>
 
         <!-- 2. APPLICATIES -->
         <section class="tab-panel" id="tab-apps">
-          <div class="card">
+          <div class="kpi-grid-5" id="appsSummaryKpi"></div>
+          <div class="card" style="margin-bottom:0;">
             <div class="card-header">
               <h2 class="card-title" id="appsTabTitle">Alle Herkende Applicaties</h2>
               <div class="controls">
-                <input type="search" class="control-input" id="appSearchInput" placeholder="Zoek app of domein..." />
+                <input type="search" class="control-input" id="appSearchInput" style="min-width:220px;" placeholder="Zoek app of domein..." />
                 <select class="control-select" id="appSortSelect">
                   <option value="events">Sorteer: Events</option>
                   <option value="volume">Sorteer: Volume</option>
+                  <option value="peak_bps">Sorteer: Piek snelheid</option>
+                  <option value="avg_bps">Sorteer: Gem. snelheid</option>
                   <option value="devices">Sorteer: Apparaten</option>
-                  <option value="name">Sorteer: Naam</option>
                   <option value="recent">Sorteer: Recent</option>
+                  <option value="name">Sorteer: Naam</option>
                 </select>
                 <select class="control-select" id="appWindowSelect">
                   <option value="3600">Laatste uur</option>
+                  <option value="21600">6 uur</option>
                   <option value="86400" selected>24 uur</option>
                   <option value="604800">7 dagen</option>
                   <option value="2592000">30 dagen</option>
                 </select>
+                <div class="view-toggle" id="appViewToggle">
+                  <button type="button" class="btn btn-sm active" data-appview="cards">▦ Kaarten</button>
+                  <button type="button" class="btn btn-sm" data-appview="table">☰ Tabel</button>
+                </div>
               </div>
             </div>
             <div class="filter-bar">
               <div class="filter-pills" id="appCatFilters"></div>
             </div>
             <div class="apps-grid" id="allAppsGrid"></div>
+            <div class="table-wrap table-scroll-lg" id="allAppsTableWrap" style="display:none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Applicatie</th>
+                    <th>Categorie</th>
+                    <th>Events</th>
+                    <th>Apparaten</th>
+                    <th>Download (↓)</th>
+                    <th>Upload (↑)</th>
+                    <th class="col-hide-sm">Gem. / Piek</th>
+                    <th>Aandeel</th>
+                    <th class="col-hide-sm">Laatst gezien</th>
+                  </tr>
+                </thead>
+                <tbody id="allAppsTableBody"></tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -248,11 +291,29 @@
 
         <!-- 3. APPARATEN -->
         <section class="tab-panel" id="tab-devices">
-          <div class="card">
+          <div class="kpi-grid-5" id="devicesSummaryKpi"></div>
+          <div class="card" style="margin-bottom:0;">
             <div class="card-header">
-              <h2 class="card-title" id="devicesTabTitle">Apparaten in het Netwerk</h2>
+              <div>
+                <h2 class="card-title" id="devicesTabTitle">Apparaten in het Netwerk</h2>
+                <div class="kpi-sub" id="devicesLastScanText"></div>
+              </div>
               <div class="controls">
                 <input type="search" class="control-input" id="deviceSearchInput" style="min-width:270px;" placeholder="Zoek naam, IP, MAC, merk of app (bijv. Netflix)..." />
+                <select class="control-select" id="deviceTypeFilter">
+                  <option value="all">Alle types</option>
+                  <option value="desktop">PC / Laptop</option>
+                  <option value="phone">Telefoon / Tablet</option>
+                  <option value="tv">Smart TV</option>
+                  <option value="console">Gameconsole</option>
+                  <option value="server">Server / NAS</option>
+                  <option value="router">Router</option>
+                  <option value="modem">Modem</option>
+                  <option value="iot">Smart Home / IoT</option>
+                  <option value="docker">Docker</option>
+                  <option value="unknown">Onbekend</option>
+                </select>
+                <button type="button" class="chip" id="deviceUnnamedBtn" title="Toon alleen apparaten zonder naam">Zonder naam</button>
               </div>
             </div>
             <div class="filter-bar">
@@ -269,16 +330,17 @@
                 <button type="button" class="chip" data-status="offline">Offline</button>
               </div>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap table-scroll-lg">
               <table>
                 <thead>
-                  <tr>
-                    <th>Status &amp; Naam</th>
-                    <th>IP / Verbinding</th>
-                    <th>Zone</th>
-                    <th>Laatst gebruikt</th>
-                    <th>MAC / Fabrikant</th>
-                    <th>Verkeer (↓ / ↑)</th>
+                  <tr id="devicesTableHead">
+                    <th class="sortable-th" data-sort="name">Status &amp; Naam</th>
+                    <th class="sortable-th" data-sort="ip">IP / Verbinding</th>
+                    <th class="sortable-th col-hide-sm" data-sort="zone">Zone</th>
+                    <th class="sortable-th" data-sort="last_app">Laatst gebruikt</th>
+                    <th class="sortable-th col-hide-sm" data-sort="vendor">MAC / Fabrikant</th>
+                    <th class="sortable-th" data-sort="bytes">Verkeer (↓ / ↑)</th>
+                    <th class="sortable-th col-hide-sm" data-sort="queries">Events / Online</th>
                     <th>Top Apps</th>
                   </tr>
                 </thead>
@@ -295,40 +357,92 @@
 
         <!-- 4. NETWERKKAART & WAN / DOUBLE NAT -->
         <section class="tab-panel" id="tab-topology">
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">Interactieve Netwerkkaart &amp; Double NAT</h2>
-                <div class="kpi-sub">Zoomen met muiswiel, slepen om te verplaatsen en klik op apparaten voor onderzoek</div>
+          <div class="kpi-grid-5" id="topoSummaryKpi"></div>
+
+          <div class="split-wide" style="margin-bottom:14px;">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Interactieve Netwerkkaart &amp; Double NAT</h2>
+                  <div class="kpi-sub">Zoomen met muiswiel, slepen om te verplaatsen, zweef voor info en klik om te onderzoeken</div>
+                </div>
+                <button class="btn btn-sm" id="refreshTopoBtn" type="button">⟳ Topologie vernieuwen</button>
               </div>
-              <button class="btn" id="refreshTopoBtn" type="button">⟳ Topologie vernieuwen</button>
+              <div class="topo-canvas-wrap" id="topoCanvasContainer"></div>
             </div>
-            <div class="topo-canvas-wrap" id="topoCanvasContainer"></div>
+
+            <div style="display:flex;flex-direction:column;gap:14px;">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header">
+                  <h2 class="card-title">Netwerkpad &amp; Double NAT Hops</h2>
+                </div>
+                <div id="doubleNatExplain"></div>
+              </div>
+
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header">
+                  <h2 class="card-title">Internet / WAN &amp; Subnets</h2>
+                  <button class="btn btn-primary btn-sm" id="speedtestBtn" type="button">⚡ Snelheidstest</button>
+                </div>
+                <div class="meta-grid" id="wanMetaGrid"></div>
+              </div>
+            </div>
           </div>
 
-          <div class="two-col">
-            <div class="card" style="margin-bottom:0;">
-              <div class="card-header">
-                <h2 class="card-title">Internet / WAN Informatie</h2>
-                <button class="btn btn-primary btn-sm" id="speedtestBtn" type="button">⚡ Snelheidstest starten</button>
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">WAN, Gateway &amp; DNS Latency (24 uur)</h2>
+                <div class="kpi-sub" id="topoHealthSub">Live gemeten pings &amp; responstijden</div>
               </div>
-              <div class="meta-grid" id="wanMetaGrid"></div>
             </div>
-
-            <div class="card" style="margin-bottom:0;">
-              <div class="card-header">
-                <h2 class="card-title">Double NAT &amp; Hops</h2>
-              </div>
-              <div id="doubleNatExplain"></div>
+            <div class="chart-wrap-sm">
+              <canvas id="topoHealthCanvas"></canvas>
+              <div class="chart-tooltip" id="topoHealthTooltip"></div>
             </div>
           </div>
         </section>
 
         <!-- 5. DNS ANALYTICS -->
         <section class="tab-panel" id="tab-dns">
+          <div class="card" style="padding:10px 14px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h2 class="card-title">DNS Analytics</h2>
+                <span class="pill" id="dnsForwarderLivePill">DNS Monitor</span>
+              </div>
+              <div class="controls">
+                <select class="control-select" id="dnsWindowSelect">
+                  <option value="900">15 min</option>
+                  <option value="3600">1 uur</option>
+                  <option value="21600">6 uur</option>
+                  <option value="86400" selected>24 uur</option>
+                  <option value="604800">7 dagen</option>
+                  <option value="2592000">30 dagen</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
           <div class="kpi-grid-6" id="dnsKpiGrid"></div>
 
-          <div class="two-col-equal" style="margin-bottom:14px;">
+          <!-- Klikbare DNS Tijdlijn -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">DNS Query-volume over tijd</h2>
+                <div class="kpi-sub">Groen = OK • Oranje/Rood = NXDOMAIN / Mislukt • Klik op een balk om dat tijdvak te filteren</div>
+              </div>
+              <div id="dnsActiveFilterChips" class="filter-pills"></div>
+            </div>
+            <div class="chart-wrap-sm">
+              <canvas id="dnsTimelineCanvas"></canvas>
+              <div class="chart-tooltip" id="dnsTimelineTooltip"></div>
+            </div>
+          </div>
+
+          <!-- 3-Koloms DNS Analyse -->
+          <div class="split-3" style="margin-bottom:14px;">
             <div class="card" style="margin-bottom:0;">
               <div class="card-header"><h2 class="card-title">Meest Opgevraagde Domeinen</h2></div>
               <div id="dnsTopDomains"></div>
@@ -338,31 +452,41 @@
               <div id="dnsTopClients"></div>
               <div id="dnsQtypePills" class="filter-pills" style="margin-top:12px;"></div>
             </div>
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header"><h2 class="card-title">Mislukte Domeinen &amp; Upstreams</h2></div>
+              <div id="dnsTopFailed"></div>
+              <div id="dnsUpstreamStats" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);"></div>
+            </div>
           </div>
 
           <div class="card" style="margin-bottom:0;">
             <div class="card-header">
-              <h2 class="card-title">DNS Activiteit</h2>
+              <h2 class="card-title">DNS Query Log</h2>
               <div class="controls">
-                <input type="search" class="control-input" id="dnsSearchInput" placeholder="Zoek domein of IP..." />
+                <input type="search" class="control-input" id="dnsSearchInput" style="min-width:220px;" placeholder="Zoek domein, antwoord of IP..." />
                 <select class="control-select" id="dnsQtypeSelect">
                   <option value="all">Alle types</option>
                   <option value="A">A</option>
                   <option value="AAAA">AAAA</option>
                   <option value="HTTPS">HTTPS</option>
+                  <option value="SVCB">SVCB</option>
                   <option value="PTR">PTR</option>
                   <option value="CNAME">CNAME</option>
+                  <option value="TXT">TXT</option>
+                  <option value="SRV">SRV</option>
+                  <option value="MX">MX</option>
                 </select>
                 <select class="control-select" id="dnsRcodeSelect">
                   <option value="all">Alle statussen</option>
                   <option value="NOERROR">NOERROR (OK)</option>
                   <option value="NXDOMAIN">NXDOMAIN</option>
+                  <option value="SERVFAIL">SERVFAIL</option>
                   <option value="BLOCKED">Geblokkeerd</option>
-                  <option value="FAILED">Mislukt</option>
+                  <option value="FAILED">Alle fouten</option>
                 </select>
               </div>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap table-scroll-lg">
               <table>
                 <thead>
                   <tr>
@@ -370,8 +494,8 @@
                     <th>Apparaat</th>
                     <th>Domein</th>
                     <th>Type</th>
-                    <th>DNS Server</th>
-                    <th>Antwoord</th>
+                    <th class="col-hide-sm">DNS Server</th>
+                    <th class="col-hide-sm">Antwoord</th>
                     <th>Responstijd</th>
                     <th>Status</th>
                   </tr>
@@ -391,6 +515,8 @@
 
         <!-- 6. LIVE & HISTORISCHE ACTIVITEIT -->
         <section class="tab-panel" id="tab-activity">
+          <div class="kpi-grid-5" id="actSummaryKpi"></div>
+
           <div class="filter-bar">
             <div class="filter-pills" id="actSubTabs">
               <button type="button" class="chip active" data-actview="live">Live Verkeer</button>
@@ -402,16 +528,22 @@
             <div class="card-header">
               <h2 class="card-title">Live Verkeer &amp; DNS Activiteit</h2>
               <div class="controls">
-                <input type="search" class="control-input" id="actSearchInput" placeholder="Filter domein, app of IP..." />
+                <input type="search" class="control-input" id="actSearchInput" style="min-width:220px;" placeholder="Filter domein, app of IP..." />
                 <select class="control-select" id="actSourceSelect">
                   <option value="all">Alle bronnen</option>
                   <option value="dns">LAN DNS-monitor</option>
+                  <option value="sniffer">Packet Sniffer</option>
                   <option value="adguard">AdGuard Home</option>
+                </select>
+                <select class="control-select" id="actDirectionSelect">
+                  <option value="all">Alle richtingen</option>
+                  <option value="out">↑ Uitgaand</option>
+                  <option value="in">↓ Inkomend</option>
                 </select>
                 <button class="btn btn-sm" id="pauseActBtn" type="button">⏸ Pauzeren</button>
               </div>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap table-scroll-lg">
               <table>
                 <thead>
                   <tr>
@@ -419,7 +551,8 @@
                     <th>Applicatie</th>
                     <th>Apparaat</th>
                     <th>Domein / Doel</th>
-                    <th>Protocol / Poort</th>
+                    <th class="col-hide-sm">Richting / Volume</th>
+                    <th class="col-hide-sm">Protocol / Poort</th>
                     <th>Bron</th>
                   </tr>
                 </thead>
@@ -429,30 +562,51 @@
           </div>
 
           <div id="actHistoryView" style="display:none;">
-            <div class="two-col-equal">
-              <div class="card">
-                <div class="card-header"><h2 class="card-title">Recent Offline / Verbroken</h2></div>
-                <div id="histOfflineList"></div>
-              </div>
-              <div class="card">
-                <div class="card-header"><h2 class="card-title">Vandaag Gezien</h2></div>
-                <div id="histTodayList"></div>
+            <div class="card" style="padding:10px 14px;">
+              <div class="card-header" style="margin-bottom:0;">
+                <div class="filter-pills" id="histEventTypeFilters">
+                  <button type="button" class="chip active" data-histtype="all">Alle gebeurtenissen</button>
+                  <button type="button" class="chip" data-histtype="discovered">Nieuw ontdekt</button>
+                  <button type="button" class="chip" data-histtype="connected">Verbonden</button>
+                  <button type="button" class="chip" data-histtype="disconnected">Verbroken</button>
+                  <button type="button" class="chip" data-histtype="offline">Offline</button>
+                </div>
+                <div class="controls">
+                  <input type="search" class="control-input" id="histSearchInput" placeholder="Filter apparaat of details..." />
+                  <select class="control-select" id="histWindowSelect">
+                    <option value="3600">1 uur</option>
+                    <option value="86400" selected>24 uur</option>
+                    <option value="604800">7 dagen</option>
+                    <option value="2592000">30 dagen</option>
+                  </select>
+                </div>
               </div>
             </div>
-            <div class="card" style="margin-bottom:0;">
-              <div class="card-header"><h2 class="card-title">Verbindings- &amp; Statusgeschiedenis</h2></div>
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Tijd</th>
-                      <th>Apparaat</th>
-                      <th>Gebeurtenis</th>
-                      <th>Details</th>
-                    </tr>
-                  </thead>
-                  <tbody id="histSessionsBody"></tbody>
-                </table>
+
+            <div class="split-3">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header"><h2 class="card-title">Recent Offline / Verbroken</h2><span class="kpi-sub num" id="histOfflineCount"></span></div>
+                <div id="histOfflineList" class="table-scroll-md"></div>
+              </div>
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header"><h2 class="card-title">Vandaag Gezien</h2><span class="kpi-sub num" id="histTodayCount"></span></div>
+                <div id="histTodayList" class="table-scroll-md"></div>
+              </div>
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header"><h2 class="card-title">Verbindings- &amp; Statusgeschiedenis</h2><span class="kpi-sub num" id="histSessCount"></span></div>
+                <div class="table-wrap table-scroll-md">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Tijd</th>
+                        <th>Apparaat</th>
+                        <th>Gebeurtenis</th>
+                        <th class="col-hide-sm">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody id="histSessionsBody"></tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </div>
@@ -460,54 +614,149 @@
 
         <!-- 7. BEVEILIGING & MELDINGEN -->
         <section class="tab-panel" id="tab-security">
-          <div class="card" style="margin-bottom:0;">
-            <div class="card-header">
-              <h2 class="card-title">Beveiliging &amp; Netwerkmeldingen</h2>
-              <div class="controls">
-                <select class="control-select" id="alertStatusFilter">
-                  <option value="all">Alle statussen</option>
-                  <option value="open" selected>Openstaand</option>
-                  <option value="acknowledged">Bevestigd</option>
-                  <option value="resolved">Opgelost</option>
-                  <option value="dismissed">Genegeerd</option>
-                </select>
-                <select class="control-select" id="alertSevFilter">
-                  <option value="all">Alle niveaus</option>
-                  <option value="critical">Kritiek</option>
-                  <option value="warning">Waarschuwing</option>
-                  <option value="info">Informatie</option>
-                </select>
+          <div class="kpi-grid-6" id="secKpiGrid"></div>
+
+          <div class="split-wide">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <h2 class="card-title">Beveiliging &amp; Netwerkmeldingen</h2>
+                <div class="controls">
+                  <input type="search" class="control-input" id="alertSearchInput" placeholder="Zoek melding, IP of domein..." />
+                  <select class="control-select" id="alertStatusFilter">
+                    <option value="all">Alle statussen</option>
+                    <option value="open" selected>Openstaand</option>
+                    <option value="acknowledged">Bevestigd</option>
+                    <option value="resolved">Opgelost</option>
+                    <option value="dismissed">Genegeerd</option>
+                  </select>
+                  <select class="control-select" id="alertSevFilter">
+                    <option value="all">Alle niveaus</option>
+                    <option value="critical">Kritiek</option>
+                    <option value="warning">Waarschuwing</option>
+                    <option value="info">Informatie</option>
+                  </select>
+                  <select class="control-select" id="alertCatFilter">
+                    <option value="all">Alle categorieën</option>
+                    <option value="security">Beveiliging</option>
+                    <option value="device">Apparaten</option>
+                    <option value="dns">DNS</option>
+                    <option value="bandwidth">Bandbreedte</option>
+                    <option value="connectivity">Connectiviteit</option>
+                    <option value="network">Netwerk</option>
+                  </select>
+                  <button type="button" class="btn btn-sm" id="bulkAckBtn" title="Alle openstaande meldingen bevestigen">✓ Alles bevestigen</button>
+                </div>
+              </div>
+              <div id="alertsList" class="alerts-grid"></div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:14px;">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">WAN Gezondheid &amp; Latency</h2>
+                    <div class="kpi-sub" id="secHealthSub">Live gemeten uitval &amp; pings</div>
+                  </div>
+                  <select class="control-select" id="secHealthWindowSelect">
+                    <option value="3600">1 uur</option>
+                    <option value="21600">6 uur</option>
+                    <option value="86400" selected>24 uur</option>
+                    <option value="604800">7 dagen</option>
+                  </select>
+                </div>
+                <div class="chart-wrap-sm">
+                  <canvas id="secHealthCanvas"></canvas>
+                  <div class="chart-tooltip" id="secHealthTooltip"></div>
+                </div>
+              </div>
+
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-header">
+                  <h2 class="card-title">Actieve Detectieregels</h2>
+                  <span class="kpi-sub" id="secBaselineBadge"></span>
+                </div>
+                <div id="secRulesList"></div>
               </div>
             </div>
-            <div id="alertsList"></div>
           </div>
         </section>
 
         <!-- 8. PTERODACTYL & SYSTEEMMONITORING -->
         <section class="tab-panel" id="tab-pterodactyl">
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">Host Systeemmonitoring (rw-server)</h2>
-              <span class="kpi-sub" id="sysHealthText">API OK</span>
+          <div class="kpi-grid-5" id="sysHostKpi"></div>
+
+          <div class="split-wide" style="margin-bottom:14px;">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Host Netwerkinterfaces</h2>
+                  <div class="kpi-sub" id="sysHostIdentity"></div>
+                </div>
+                <span class="kpi-sub" id="sysHealthText">API OK</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Interface</th>
+                      <th>IPv4 / MAC</th>
+                      <th>Status / Link</th>
+                      <th>Live Snelheid (↓ / ↑)</th>
+                      <th class="col-hide-sm">Totaal Verkeer</th>
+                      <th class="col-hide-sm">Fouten / Drops</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sysInterfacesBody"></tbody>
+                </table>
+              </div>
             </div>
-            <div class="meta-grid" id="systemMetricsGrid"></div>
+
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Bridge / Host Bandbreedte (1u)</h2>
+                  <div class="kpi-sub" id="pteroBwSub">Live interface-verkeer</div>
+                </div>
+                <select class="control-select" id="pteroBwIfaceSelect">
+                  <option value="pterodactyl0">pterodactyl0</option>
+                  <option value="all">Primaire interface</option>
+                </select>
+              </div>
+              <div class="chart-wrap-sm">
+                <canvas id="pteroBwCanvas"></canvas>
+                <div class="chart-tooltip" id="pteroBwTooltip"></div>
+              </div>
+            </div>
           </div>
+
+          <div class="kpi-grid" id="pteroContKpi"></div>
 
           <div class="card" style="margin-bottom:0;">
             <div class="card-header">
-              <h2 class="card-title">Pterodactyl &amp; Docker Containers</h2>
-              <span class="kpi-sub" id="dockerStatusText">Controleren...</span>
+              <div>
+                <h2 class="card-title">Pterodactyl &amp; Docker Containers</h2>
+                <span class="kpi-sub" id="dockerStatusText">Controleren...</span>
+              </div>
+              <div class="controls">
+                <input type="search" class="control-input" id="contSearchInput" placeholder="Zoek container, image of poort..." />
+                <div class="filter-pills" id="contFilterPills">
+                  <button type="button" class="chip active" data-contfilter="all">Alle</button>
+                  <button type="button" class="chip" data-contfilter="ptero">Pterodactyl</button>
+                  <button type="button" class="chip" data-contfilter="other">Overig</button>
+                </div>
+              </div>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap table-scroll-lg">
               <table>
                 <thead>
                   <tr>
                     <th>Container</th>
                     <th>IP-adres</th>
-                    <th>Image</th>
-                    <th>Live Snelheid (RX / TX)</th>
-                    <th>Totaal Verkeer</th>
+                    <th class="col-hide-sm">Image &amp; Poorten</th>
+                    <th>CPU</th>
                     <th>Geheugen</th>
+                    <th>Live Snelheid (↓ / ↑)</th>
+                    <th class="col-hide-sm">Totaal Verkeer / PIDs</th>
                   </tr>
                 </thead>
                 <tbody id="containersTableBody"></tbody>
@@ -516,17 +765,44 @@
           </div>
         </section>
 
-        <!-- 9. INSTELLINGEN -->
+        <!-- 9. INSTELLINGEN & DIAGNOSE -->
         <section class="tab-panel" id="tab-settings">
-          <div class="two-col">
+          <div class="split-3" style="margin-bottom:14px;">
             <div class="card" style="margin-bottom:0;">
-              <div class="card-header"><h2 class="card-title">Router DNS Instellen (ASUS / Double NAT)</h2></div>
-              <div id="routerGuideContent" class="kpi-sub" style="font-size:13px;color:var(--text-muted);line-height:1.65;"></div>
+              <div class="card-header">
+                <h2 class="card-title">Collectoren &amp; Pipeline</h2>
+                <span class="pill num" id="settingsVersionPill">v2.1</span>
+              </div>
+              <div id="collectorHealthContent"></div>
             </div>
+
             <div class="card" style="margin-bottom:0;">
-              <div class="card-header"><h2 class="card-title">Systeemstatus &amp; Configuratie</h2></div>
+              <div class="card-header">
+                <h2 class="card-title">Actieve Configuratie</h2>
+              </div>
               <div id="systemStatusContent"></div>
             </div>
+
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <h2 class="card-title">Database &amp; Onderhoud</h2>
+              </div>
+              <div id="dbMaintenanceContent"></div>
+              <div class="controls" style="margin-top:12px;">
+                <button type="button" class="btn btn-sm" id="maintPruneBtn">🧹 Nu opschonen</button>
+                <button type="button" class="btn btn-sm" id="maintScanBtn">⟳ Netwerk scannen</button>
+                <button type="button" class="btn btn-primary btn-sm" id="maintExportBtn">⬇ Diagnose JSON</button>
+              </div>
+              <div class="kpi-sub" id="maintStatusMsg" style="margin-top:6px;"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-header">
+              <h2 class="card-title">Router DNS Instellen &amp; Verificatie (ASUS / Double NAT)</h2>
+              <span class="status-badge st-unknown" id="dnsVerifyBadge">Controleren...</span>
+            </div>
+            <div id="routerGuideContent" class="prose-guard" style="font-size:13px;color:var(--text-muted);line-height:1.65;"></div>
           </div>
         </section>
       </main>

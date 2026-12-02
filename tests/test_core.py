@@ -605,3 +605,71 @@ def test_per_client_sessions_timeline_and_search_apis(tmp_path: Path) -> None:
         assert dns_nx["total_filtered"] == 1 and dns_nx["queries"][0]["domain"] == "nonexistent.invalid"
         dns_nf = client.get("/api/devices/192.168.50.188/dns?search=netflix").json()
         assert dns_nf["total_filtered"] == 1
+
+
+def test_v21_telemetry_and_diagnostics_endpoints(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=str(tmp_path / "v21_demo"),
+        demo_mode=True,
+        enable_dns_monitor=False,
+        monitor_docker=False,
+        adguard_url="http://192.168.50.2:3000",
+        adguard_auth="admin:supersecretpassword",
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        ov = client.get("/api/overview?window=86400").json()
+        assert "device_breakdown" in ov["stats"]
+        assert "total_rx_bytes" in ov["stats"]
+        assert "dns_snapshot" in ov
+
+        apps_res = client.get("/api/apps?sort=peak_bps").json()
+        assert "summary" in apps_res and "category_counts" in apps_res
+        app_det = client.get("/api/apps/youtube").json()
+        assert "protocols" in app_det and "sources" in app_det and "traffic_pct" in app_det["summary"]
+
+        devs_res = client.get("/api/devices").json()
+        assert "counts" in devs_res and "by_zone" in devs_res["counts"]
+        assert all("open_alerts" in d for d in devs_res["devices"])
+
+        dev_det = client.get("/api/devices/192.168.50.101").json()
+        assert "window_bytes_in" in dev_det and "dns_summary" in dev_det and "categories" in dev_det
+
+        dns = client.get("/api/dns/analytics?window=86400").json()
+        assert "top_failed_domains" in dns and "upstream_stats" in dns and "rcode_counts" in dns
+        assert "queries_per_min" in dns["summary"]
+        # NXDOMAIN mag niet dubbel geteld worden als SERVFAIL error_count
+        if dns["summary"]["nxdomain_count"] > 0:
+            assert dns["summary"]["error_count"] != dns["summary"]["nxdomain_count"] or dns["summary"]["error_count"] == 0
+
+        act = client.get("/api/activity?source=sniffer&direction=out").json()
+        assert "summary" in act and "events_per_min" in act["summary"]
+
+        hist = client.get("/api/history?window=86400&event_type=all").json()
+        assert "summary" in hist
+
+        hm = client.get("/api/health-metrics?window=86400").json()
+        assert "avg_latency_ms" in hm and "min_latency_ms" in hm and "max_latency_ms" in hm
+
+        alerts = client.get("/api/alerts?status=all").json()
+        assert "summary" in alerts and "rules" in alerts and len(alerts["rules"]) >= 5
+        bulk = client.post("/api/alerts/bulk", json={"from_status": "open", "to_status": "acknowledged", "severity": "all"})
+        assert bulk.status_code == 200 and "updated" in bulk.json()
+
+        sys_data = client.get("/api/system").json()
+        assert "hostname" in sys_data and "cpu_cores" in sys_data and "history" in sys_data
+        conts = client.get("/api/containers").json()["containers"]
+        assert conts and "cpu_pct" in conts[0] and "ports" in conts[0]
+
+        settings_data = client.get("/api/settings").json()
+        assert "db_stats" in settings_data and "pipeline" in settings_data and "tasks" in settings_data
+        assert "supersecretpassword" not in json.dumps(settings_data)
+
+        prune = client.post("/api/maintenance/prune")
+        assert prune.status_code == 200 and "pruned" in prune.json()
+
+        diag = client.get("/api/diagnostics/export")
+        assert diag.status_code == 200
+        diag_text = json.dumps(diag.json())
+        assert "supersecretpassword" not in diag_text
+        assert "db_stats" in diag.json() and "pipeline" in diag.json()

@@ -541,25 +541,33 @@ class Database:
         search: str = "",
         limit: int = 100,
         offset: int = 0,
+        bucket_start: int | None = None,
+        bucket_end: int | None = None,
     ) -> dict[str, Any]:
         since = int(time.time()) - max(60, int(window_seconds))
-        clauses = ["ts >= ?"]
-        params: list[Any] = [since]
+        clauses: list[str] = []
+        params: list[Any] = []
+        if bucket_start is not None and bucket_end is not None:
+            clauses.append("q.ts >= ? AND q.ts < ?")
+            params.extend([int(bucket_start), int(bucket_end)])
+        else:
+            clauses.append("q.ts >= ?")
+            params.append(since)
         if device_ip and device_ip != "all":
-            clauses.append("client_ip = ?")
+            clauses.append("q.client_ip = ?")
             params.append(device_ip)
         if qtype and qtype != "all":
-            clauses.append("qtype = ?")
+            clauses.append("q.qtype = ?")
             params.append(qtype)
         if rcode and rcode != "all":
             if rcode == "FAILED":
-                clauses.append("rcode != 'NOERROR'")
+                clauses.append("q.rcode != 'NOERROR'")
             else:
-                clauses.append("rcode = ?")
+                clauses.append("q.rcode = ?")
                 params.append(rcode)
         if search:
             like = f"%{search.strip().lower()}%"
-            clauses.append("(LOWER(domain) LIKE ? OR LOWER(client_ip) LIKE ? OR LOWER(response_summary) LIKE ?)")
+            clauses.append("(LOWER(q.domain) LIKE ? OR LOWER(q.client_ip) LIKE ? OR LOWER(q.response_summary) LIKE ?)")
             params.extend([like, like, like])
         where_sql = " AND ".join(clauses)
 
@@ -569,7 +577,7 @@ class Database:
                 SELECT COUNT(*) AS total_queries,
                        AVG(response_ms) AS avg_response_ms,
                        SUM(CASE WHEN rcode = 'NXDOMAIN' THEN 1 ELSE 0 END) AS nxdomain_count,
-                       SUM(CASE WHEN rcode NOT IN ('NOERROR', 'BLOCKED') THEN 1 ELSE 0 END) AS error_count,
+                       SUM(CASE WHEN rcode NOT IN ('NOERROR', 'BLOCKED', 'NXDOMAIN') THEN 1 ELSE 0 END) AS error_count,
                        SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END) AS blocked_count,
                        SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END) AS cache_hits,
                        COUNT(DISTINCT domain) AS unique_domains,
@@ -590,6 +598,49 @@ class Database:
                 GROUP BY domain
                 ORDER BY cnt DESC
                 LIMIT 15
+                """,
+                (since,),
+            ).fetchall()
+
+            top_failed_rows = self._conn.execute(
+                """
+                SELECT domain,
+                       rcode,
+                       COUNT(*) AS cnt,
+                       COUNT(DISTINCT client_ip) AS client_count,
+                       MAX(ts) AS last_ts,
+                       MAX(app_id) AS app_id
+                FROM dns_queries
+                WHERE ts >= ? AND rcode != 'NOERROR' AND domain != ''
+                GROUP BY domain, rcode
+                ORDER BY cnt DESC
+                LIMIT 10
+                """,
+                (since,),
+            ).fetchall()
+
+            upstream_rows = self._conn.execute(
+                """
+                SELECT COALESCE(NULLIF(dns_server, ''), 'unknown') AS dns_server,
+                       COUNT(*) AS cnt,
+                       AVG(response_ms) AS avg_ms,
+                       SUM(CASE WHEN rcode != 'NOERROR' THEN 1 ELSE 0 END) AS failed_cnt,
+                       SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END) AS cache_hits
+                FROM dns_queries
+                WHERE ts >= ?
+                GROUP BY COALESCE(NULLIF(dns_server, ''), 'unknown')
+                ORDER BY cnt DESC
+                """,
+                (since,),
+            ).fetchall()
+
+            rcode_rows = self._conn.execute(
+                """
+                SELECT rcode, COUNT(*) AS cnt
+                FROM dns_queries
+                WHERE ts >= ?
+                GROUP BY rcode
+                ORDER BY cnt DESC
                 """,
                 (since,),
             ).fetchall()
@@ -637,7 +688,7 @@ class Database:
             ).fetchall()
 
             filtered_total = self._conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM dns_queries WHERE {where_sql}",
+                f"SELECT COUNT(*) AS cnt FROM dns_queries q WHERE {where_sql}",
                 params,
             ).fetchone()["cnt"]
 
@@ -647,7 +698,7 @@ class Database:
                        COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), q.client_ip) AS device_name
                 FROM dns_queries q
                 LEFT JOIN devices d ON d.ip = q.client_ip
-                WHERE {where_sql.replace('ts >=', 'q.ts >=').replace('client_ip =', 'q.client_ip =').replace('qtype =', 'q.qtype =').replace('rcode ', 'q.rcode ')}
+                WHERE {where_sql}
                 ORDER BY q.ts DESC, q.id DESC
                 LIMIT ? OFFSET ?
                 """,
@@ -673,9 +724,32 @@ class Database:
             d["avg_ms"] = round(d["avg_ms"], 1) if d["avg_ms"] is not None else None
             top_dom_out.append(d)
 
+        top_failed_out = []
+        for r in top_failed_rows:
+            d = dict(r)
+            meta = APPS.get(d.get("app_id") or "dns", APPS["dns"])
+            d["app_name"] = meta["name"]
+            d["color"] = meta["color"]
+            top_failed_out.append(d)
+
+        upstream_out = []
+        for r in upstream_rows:
+            u = dict(r)
+            u["avg_ms"] = round(u["avg_ms"], 1) if u["avg_ms"] is not None else None
+            u["failed_cnt"] = int(u["failed_cnt"] or 0)
+            u["cache_hits"] = int(u["cache_hits"] or 0)
+            upstream_out.append(u)
+
+        timeline_out = []
+        for r in timeline_rows:
+            t = dict(r)
+            t["bucket_end"] = int(t["bucket_ts"]) + bucket_sec
+            timeline_out.append(t)
+
         return {
             "summary": {
                 "total_queries": total_q,
+                "queries_per_min": round(total_q / max(1.0, window_seconds / 60.0), 2),
                 "avg_response_ms": round(summary["avg_response_ms"], 1) if (summary and summary["avg_response_ms"] is not None) else None,
                 "nxdomain_count": int(summary["nxdomain_count"] or 0) if summary else 0,
                 "error_count": int(summary["error_count"] or 0) if summary else 0,
@@ -686,9 +760,13 @@ class Database:
                 "unique_clients": int(summary["unique_clients"] or 0) if summary else 0,
             },
             "top_domains": top_dom_out,
+            "top_failed_domains": top_failed_out,
+            "upstream_stats": upstream_out,
+            "rcode_counts": [dict(r) for r in rcode_rows],
             "top_clients": [dict(r) for r in top_clients],
             "qtypes": [dict(r) for r in qtype_rows],
-            "timeline": [dict(r) for r in timeline_rows],
+            "timeline": timeline_out,
+            "bucket_seconds": bucket_sec,
             "queries": queries_out,
             "total_filtered": filtered_total,
         }
@@ -725,6 +803,8 @@ class Database:
                 SELECT COUNT(*) AS total,
                        SUM(CASE WHEN online = 1 THEN 1 ELSE 0 END) AS up_count,
                        AVG(latency_ms) AS avg_latency_ms,
+                       MIN(latency_ms) AS min_latency_ms,
+                       MAX(latency_ms) AS max_latency_ms,
                        AVG(packet_loss_pct) AS avg_loss_pct,
                        AVG(jitter_ms) AS avg_jitter_ms,
                        AVG(gateway_ms) AS avg_gateway_ms,
@@ -766,6 +846,9 @@ class Database:
             else:
                 status = "healthy"
 
+        def _r2(val: Any) -> float | None:
+            return round(float(val), 2) if val is not None else None
+
         return {
             "status": status,
             "online": bool(lat_dict["online"]) if lat_dict is not None else None,
@@ -774,6 +857,13 @@ class Database:
             "jitter_ms": lat_dict["jitter_ms"] if lat_dict else None,
             "gateway_ms": lat_dict["gateway_ms"] if lat_dict else None,
             "dns_ms": lat_dict["dns_ms"] if lat_dict else None,
+            "avg_latency_ms": _r2(agg["avg_latency_ms"]) if agg else None,
+            "min_latency_ms": _r2(agg["min_latency_ms"]) if agg else None,
+            "max_latency_ms": _r2(agg["max_latency_ms"]) if agg else None,
+            "avg_loss_pct": _r2(agg["avg_loss_pct"]) if agg else None,
+            "avg_jitter_ms": _r2(agg["avg_jitter_ms"]) if agg else None,
+            "avg_gateway_ms": _r2(agg["avg_gateway_ms"]) if agg else None,
+            "avg_dns_ms": _r2(agg["avg_dns_ms"]) if agg else None,
             "uptime_pct": uptime_pct,
             "sample_count": total,
             "last_interruption_ts": last_outage["ts"] if last_outage else None,
@@ -838,6 +928,8 @@ class Database:
         status: str = "all",
         severity: str = "all",
         limit: int = 100,
+        category: str = "all",
+        search: str = "",
     ) -> list[dict[str, Any]]:
         clauses = ["1=1"]
         params: list[Any] = []
@@ -847,6 +939,17 @@ class Database:
         if severity and severity != "all":
             clauses.append("a.severity = ?")
             params.append(severity)
+        if category and category != "all":
+            clauses.append("a.category = ?")
+            params.append(category)
+        if search:
+            like = f"%{search.strip().lower()}%"
+            clauses.append(
+                "(LOWER(a.title) LIKE ? OR LOWER(a.description) LIKE ? OR LOWER(a.device_ip) LIKE ? "
+                "OR LOWER(a.category) LIKE ? OR LOWER(COALESCE(d.custom_name, '')) LIKE ? "
+                "OR LOWER(COALESCE(d.hostname, '')) LIKE ?)"
+            )
+            params.extend([like, like, like, like, like, like])
         where_sql = " AND ".join(clauses)
         params.append(min(500, max(1, int(limit))))
 
@@ -875,6 +978,85 @@ class Database:
                 item["evidence"] = {}
             out.append(item)
         return out
+
+    def get_alert_summary(self) -> dict[str, Any]:
+        with self._lock:
+            status_rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM alerts GROUP BY status"
+            ).fetchall()
+            sev_rows = self._conn.execute(
+                "SELECT severity, COUNT(*) AS cnt FROM alerts GROUP BY severity"
+            ).fetchall()
+            cat_rows = self._conn.execute(
+                "SELECT category, COUNT(*) AS cnt FROM alerts GROUP BY category"
+            ).fetchall()
+            conf_row = self._conn.execute(
+                """
+                SELECT SUM(CASE WHEN is_confirmed = 1 THEN 1 ELSE 0 END) AS confirmed_count,
+                       SUM(CASE WHEN is_confirmed = 0 THEN 1 ELSE 0 END) AS pattern_count
+                FROM alerts
+                """
+            ).fetchone()
+
+        by_status = {"open": 0, "acknowledged": 0, "resolved": 0, "dismissed": 0}
+        for r in status_rows:
+            st = str(r["status"])
+            by_status[st] = int(r["cnt"] or 0)
+
+        by_severity = {"critical": 0, "warning": 0, "info": 0}
+        for r in sev_rows:
+            sv = str(r["severity"])
+            by_severity[sv] = int(r["cnt"] or 0)
+
+        by_category: dict[str, int] = {}
+        for r in cat_rows:
+            by_category[str(r["category"])] = int(r["cnt"] or 0)
+
+        return {
+            "by_status": by_status,
+            "by_severity": by_severity,
+            "by_category": by_category,
+            "confirmed_count": int((conf_row["confirmed_count"] or 0) if conf_row else 0),
+            "pattern_count": int((conf_row["pattern_count"] or 0) if conf_row else 0),
+        }
+
+    def bulk_update_alerts(
+        self,
+        from_status: str,
+        to_status: str,
+        severity: str = "all",
+    ) -> int:
+        valid_statuses = ("open", "acknowledged", "resolved", "dismissed")
+        if to_status not in valid_statuses:
+            return 0
+        if from_status not in (*valid_statuses, "all", "active"):
+            return 0
+
+        now = int(time.time())
+        clauses: list[str] = []
+        params: list[Any] = [to_status, now]
+
+        if from_status == "active":
+            clauses.append("status IN ('open', 'acknowledged')")
+        elif from_status == "all":
+            clauses.append("status != ?")
+            params.append(to_status)
+        else:
+            clauses.append("status = ?")
+            params.append(from_status)
+
+        if severity and severity != "all":
+            clauses.append("severity = ?")
+            params.append(severity)
+
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE alerts SET status = ?, updated_at = ? WHERE {where_sql}",
+                params,
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
 
     def update_alert_status(self, alert_id: int, status: str) -> dict[str, Any] | None:
         if status not in ("open", "acknowledged", "resolved", "dismissed"):
@@ -949,6 +1131,7 @@ class Database:
             "name": "LOWER(app_name) ASC",
             "recent": "last_seen DESC",
         }
+        python_sort = sort in ("peak_bps", "avg_bps")
         order_sql = order_map.get(sort, order_map["events"])
 
         with self._lock:
@@ -958,6 +1141,8 @@ class Database:
             ).fetchone()
             grand_total = float((total_vol_row["grand_total"] or 0) if total_vol_row else 0)
 
+            limit_sql = "" if python_sort else "LIMIT ?"
+            query_params = params if python_sort else (params + [int(limit)])
             rows = self._conn.execute(
                 f"""
                 SELECT app_id,
@@ -974,9 +1159,9 @@ class Database:
                 WHERE {where_sql}
                 GROUP BY app_id
                 ORDER BY {order_sql}
-                LIMIT ?
+                {limit_sql}
                 """,
-                params + [int(limit)],
+                query_params,
             ).fetchall()
 
             bucket_sec = max(60, int(window_seconds) // 24)
@@ -1018,13 +1203,69 @@ class Database:
                     "last_seen": r["last_seen"],
                 }
             )
+        if python_sort:
+            results.sort(key=lambda x: (-x[sort], -x["total_bytes"], -x["event_count"]))
+            results = results[: int(limit)]
         return results
+
+    def get_apps_summary(
+        self,
+        window_seconds: int = 86400,
+        hide_noise: bool = True,
+    ) -> dict[str, Any]:
+        since = int(time.time()) - max(60, int(window_seconds))
+        noise_sql = "AND is_noise = 0" if hide_noise else ""
+        with self._lock:
+            agg = self._conn.execute(
+                f"""
+                SELECT COUNT(DISTINCT app_id) AS total_apps,
+                       COUNT(*) AS total_events,
+                       COALESCE(SUM(bytes), 0) AS total_bytes,
+                       COALESCE(SUM(CASE WHEN direction = 'in' THEN bytes ELSE 0 END), 0) AS bytes_in,
+                       COALESCE(SUM(CASE WHEN direction != 'in' THEN bytes ELSE 0 END), 0) AS bytes_out,
+                       COUNT(DISTINCT src_ip) AS unique_devices
+                FROM activity_events
+                WHERE ts >= ? {noise_sql}
+                """,
+                (since,),
+            ).fetchone()
+            app_cat_rows = self._conn.execute(
+                f"""
+                SELECT app_id, MAX(category) AS category
+                FROM activity_events
+                WHERE ts >= ? {noise_sql}
+                GROUP BY app_id
+                """,
+                (since,),
+            ).fetchall()
+
+        category_counts: dict[str, int] = {}
+        for r in app_cat_rows:
+            aid = r["app_id"]
+            cat = APPS[aid]["category"] if aid in APPS else (r["category"] or "other")
+            category_counts[cat] = category_counts.get(cat, 0) + 1
+
+        return {
+            "total_apps": int((agg["total_apps"] or 0) if agg else 0),
+            "total_events": int((agg["total_events"] or 0) if agg else 0),
+            "total_bytes": int((agg["total_bytes"] or 0) if agg else 0),
+            "bytes_in": int((agg["bytes_in"] or 0) if agg else 0),
+            "bytes_out": int((agg["bytes_out"] or 0) if agg else 0),
+            "unique_devices": int((agg["unique_devices"] or 0) if agg else 0),
+            "category_counts": category_counts,
+        }
 
     def get_app_detail(self, app_id: str, window_seconds: int = 86400) -> dict[str, Any]:
         since = int(time.time()) - max(60, int(window_seconds))
         meta = APPS.get(app_id, {"id": app_id, "name": app_id, "category": "other", "color": "#64748B", "is_noise": False})
         bucket_sec = max(60, int(window_seconds) // 24)
         with self._lock:
+            grand_row = self._conn.execute(
+                "SELECT COALESCE(SUM(bytes), 0) AS grand_total FROM activity_events WHERE ts >= ?",
+                (since,),
+            ).fetchone()
+            grand_total = float((grand_row["grand_total"] or 0) if grand_row else 0)
+
             summary = self._conn.execute(
                 """
                 SELECT COUNT(*) AS event_count,
@@ -1041,7 +1282,7 @@ class Database:
 
             domains = self._conn.execute(
                 """
-                SELECT domain, COUNT(*) AS cnt, SUM(bytes) AS total_bytes, MAX(ts) AS last_seen
+                SELECT domain, COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total_bytes, MAX(ts) AS last_seen
                 FROM activity_events
                 WHERE app_id = ? AND ts >= ? AND domain != ''
                 GROUP BY domain
@@ -1055,7 +1296,9 @@ class Database:
                 """
                 SELECT e.src_ip AS ip,
                        COUNT(*) AS cnt,
-                       SUM(e.bytes) AS total_bytes,
+                       COALESCE(SUM(e.bytes), 0) AS total_bytes,
+                       COALESCE(SUM(CASE WHEN e.direction = 'in' THEN e.bytes ELSE 0 END), 0) AS bytes_in,
+                       COALESCE(SUM(CASE WHEN e.direction != 'in' THEN e.bytes ELSE 0 END), 0) AS bytes_out,
                        MIN(e.ts) AS first_seen,
                        MAX(e.ts) AS last_seen,
                        COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), e.src_ip) AS display_name,
@@ -1079,13 +1322,38 @@ class Database:
                 """
                 SELECT (ts / ?) * ? AS bucket_ts,
                        COUNT(*) AS events,
-                       SUM(bytes) AS bytes
+                       COALESCE(SUM(bytes), 0) AS bytes,
+                       COALESCE(SUM(CASE WHEN direction = 'in' THEN bytes ELSE 0 END), 0) AS bytes_in,
+                       COALESCE(SUM(CASE WHEN direction != 'in' THEN bytes ELSE 0 END), 0) AS bytes_out
                 FROM activity_events
                 WHERE app_id = ? AND ts >= ?
                 GROUP BY bucket_ts
                 ORDER BY bucket_ts ASC
                 """,
                 (bucket_sec, bucket_sec, app_id, since),
+            ).fetchall()
+
+            protocols = self._conn.execute(
+                """
+                SELECT proto, dst_port, COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total_bytes
+                FROM activity_events
+                WHERE app_id = ? AND ts >= ?
+                GROUP BY proto, dst_port
+                ORDER BY cnt DESC
+                LIMIT 12
+                """,
+                (app_id, since),
+            ).fetchall()
+
+            sources = self._conn.execute(
+                """
+                SELECT source, COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total_bytes
+                FROM activity_events
+                WHERE app_id = ? AND ts >= ?
+                GROUP BY source
+                ORDER BY cnt DESC
+                """,
+                (app_id, since),
             ).fetchall()
 
             recent = self._conn.execute(
@@ -1102,6 +1370,10 @@ class Database:
             ).fetchall()
 
         total_bytes = int((summary["total_bytes"] or 0) if summary else 0)
+        max_bucket_bytes = max((int(t["bytes"] or 0) for t in timeline), default=0)
+        peak_bps = round((max_bucket_bytes * 8.0) / bucket_sec, 1)
+        traffic_pct = round((total_bytes / grand_total) * 100.0, 1) if grand_total > 0 else 0.0
+
         return {
             "app": meta,
             "summary": {
@@ -1110,12 +1382,16 @@ class Database:
                 "bytes_in": int((summary["bytes_in"] or 0) if summary else 0),
                 "bytes_out": int((summary["bytes_out"] or 0) if summary else 0),
                 "avg_bps": round((total_bytes * 8.0) / max(60.0, float(window_seconds)), 1),
+                "peak_bps": peak_bps,
+                "traffic_pct": traffic_pct,
                 "device_count": summary["device_count"] if summary else 0,
                 "last_seen": summary["last_seen"] if summary else None,
             },
             "top_domains": [dict(r) for r in domains],
             "top_devices": [dict(r) for r in dev_rows],
             "timeline": [dict(r) for r in timeline],
+            "protocols": [dict(r) for r in protocols],
+            "sources": [dict(r) for r in sources],
             "recent_events": [dict(r) for r in recent],
         }
 
@@ -1184,6 +1460,17 @@ class Database:
                 (search_since,),
             ).fetchall()
 
+            alert_rows = self._conn.execute(
+                """
+                SELECT device_ip, COUNT(*) AS cnt
+                FROM alerts
+                WHERE status IN ('open', 'acknowledged') AND device_ip != ''
+                GROUP BY device_ip
+                """
+            ).fetchall()
+
+        alerts_by_ip: dict[str, int] = {r["device_ip"]: int(r["cnt"] or 0) for r in alert_rows}
+
         apps_by_ip: dict[str, list[dict[str, Any]]] = {}
         for ar in app_rows:
             ip = ar["src_ip"]
@@ -1218,8 +1505,41 @@ class Database:
             item["status"] = r["status"] or ("online" if r["is_online"] else "offline")
             item["top_apps"] = apps_by_ip.get(r["ip"], [])
             item["last_app"] = last_app_by_ip.get(r["ip"])
+            item["open_alerts"] = alerts_by_ip.get(r["ip"], 0)
             out.append(item)
         return out
+
+    def get_device_counts(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN is_online = 1 THEN 1 ELSE 0 END) AS online,
+                       SUM(CASE WHEN status = 'recently_disconnected' THEN 1 ELSE 0 END) AS recently_disconnected,
+                       SUM(CASE WHEN status = 'offline' OR (is_online = 0 AND COALESCE(status, 'offline') != 'recently_disconnected') THEN 1 ELSE 0 END) AS offline,
+                       SUM(CASE WHEN COALESCE(custom_name, '') = '' AND COALESCE(hostname, '') = '' THEN 1 ELSE 0 END) AS unnamed_count,
+                       COALESCE(SUM(bytes_in), 0) AS total_bytes_in,
+                       COALESCE(SUM(bytes_out), 0) AS total_bytes_out,
+                       SUM(CASE WHEN subnet_zone = 'inner_lan' THEN 1 ELSE 0 END) AS inner_lan,
+                       SUM(CASE WHEN subnet_zone = 'outer_nat' THEN 1 ELSE 0 END) AS outer_nat,
+                       SUM(CASE WHEN subnet_zone = 'docker' THEN 1 ELSE 0 END) AS docker
+                FROM devices
+                """
+            ).fetchone()
+        return {
+            "total": int((row["total"] or 0) if row else 0),
+            "online": int((row["online"] or 0) if row else 0),
+            "recently_disconnected": int((row["recently_disconnected"] or 0) if row else 0),
+            "offline": int((row["offline"] or 0) if row else 0),
+            "unnamed_count": int((row["unnamed_count"] or 0) if row else 0),
+            "total_bytes_in": int((row["total_bytes_in"] or 0) if row else 0),
+            "total_bytes_out": int((row["total_bytes_out"] or 0) if row else 0),
+            "by_zone": {
+                "inner_lan": int((row["inner_lan"] or 0) if row else 0),
+                "outer_nat": int((row["outer_nat"] or 0) if row else 0),
+                "docker": int((row["docker"] or 0) if row else 0),
+            },
+        }
 
     def get_device_app_sessions(
         self,
@@ -1529,6 +1849,37 @@ class Database:
                 """,
                 (ip,),
             ).fetchall()
+            win_bytes_row = self._conn.execute(
+                f"""
+                SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN bytes ELSE 0 END), 0) AS window_bytes_in,
+                       COALESCE(SUM(CASE WHEN direction != 'in' THEN bytes ELSE 0 END), 0) AS window_bytes_out
+                FROM activity_events
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
+                """,
+                (ip, since),
+            ).fetchone()
+            dns_agg = self._conn.execute(
+                """
+                SELECT COUNT(*) AS total_queries,
+                       SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END) AS blocked_count,
+                       SUM(CASE WHEN rcode = 'NXDOMAIN' THEN 1 ELSE 0 END) AS nxdomain_count,
+                       AVG(response_ms) AS avg_response_ms,
+                       SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END) AS cache_hits
+                FROM dns_queries
+                WHERE client_ip = ? AND ts >= ?
+                """,
+                (ip, since),
+            ).fetchone()
+            cat_rows = self._conn.execute(
+                f"""
+                SELECT category, COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total_bytes
+                FROM activity_events
+                WHERE src_ip = ? AND ts >= ? {noise_sql}
+                GROUP BY category
+                ORDER BY cnt DESC
+                """,
+                (ip, since),
+            ).fetchall()
 
         dominant_by_bucket: dict[int, dict[str, Any]] = {}
         for ba in bucket_apps:
@@ -1576,6 +1927,15 @@ class Database:
                     "last_seen": r["last_seen"],
                 }
             )
+        dns_total_q = int((dns_agg["total_queries"] or 0) if dns_agg else 0)
+        dns_cache_hits = int((dns_agg["cache_hits"] or 0) if dns_agg else 0)
+        dns_summary = {
+            "total_queries": dns_total_q,
+            "blocked_count": int((dns_agg["blocked_count"] or 0) if dns_agg else 0),
+            "nxdomain_count": int((dns_agg["nxdomain_count"] or 0) if dns_agg else 0),
+            "avg_response_ms": round(float(dns_agg["avg_response_ms"]), 1) if (dns_agg and dns_agg["avg_response_ms"] is not None) else None,
+            "cache_hit_pct": round((dns_cache_hits / dns_total_q) * 100.0, 1) if dns_total_q > 0 else None,
+        }
         return {
             "device": dev_dict,
             "top_apps": enriched_apps,
@@ -1586,6 +1946,10 @@ class Database:
             "bucket_seconds": bucket_sec,
             "window_seconds": window_seconds,
             "hide_noise": hide_noise,
+            "window_bytes_in": int((win_bytes_row["window_bytes_in"] or 0) if win_bytes_row else 0),
+            "window_bytes_out": int((win_bytes_row["window_bytes_out"] or 0) if win_bytes_row else 0),
+            "dns_summary": dns_summary,
+            "categories": [dict(r) for r in cat_rows],
             "sessions": [dict(r) for r in sessions],
             "dns_queries": [dict(r) for r in dns_rows],
             "alerts": [dict(r) for r in alert_rows],
@@ -1599,6 +1963,7 @@ class Database:
         device_ip: str | None = None,
         search: str | None = None,
         source: str | None = None,
+        direction: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses = ["1=1"]
         params: list[Any] = []
@@ -1611,8 +1976,14 @@ class Database:
             clauses.append("e.src_ip = ?")
             params.append(device_ip)
         if source and source != "all":
-            clauses.append("e.source = ?")
-            params.append(source)
+            if source == "sniffer":
+                clauses.append("e.source LIKE 'sniffer%'")
+            else:
+                clauses.append("e.source = ?")
+                params.append(source)
+        if direction and direction in ("in", "out"):
+            clauses.append("e.direction = ?")
+            params.append(direction)
         if search:
             like = f"%{search.strip().lower()}%"
             clauses.append(
@@ -1646,6 +2017,42 @@ class Database:
             item["color"] = meta["color"]
             results.append(item)
         return results
+
+    def get_activity_summary(
+        self,
+        window_seconds: int = 900,
+        hide_noise: bool = True,
+    ) -> dict[str, Any]:
+        since = int(time.time()) - max(60, int(window_seconds))
+        noise_sql = "AND is_noise = 0" if hide_noise else ""
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS total_events,
+                       COUNT(DISTINCT src_ip) AS active_devices,
+                       COUNT(DISTINCT app_id) AS active_apps,
+                       COALESCE(SUM(bytes), 0) AS total_bytes,
+                       SUM(CASE WHEN source = 'dns' THEN 1 ELSE 0 END) AS src_dns,
+                       SUM(CASE WHEN source LIKE 'sniffer%' THEN 1 ELSE 0 END) AS src_sniffer,
+                       SUM(CASE WHEN source = 'adguard' THEN 1 ELSE 0 END) AS src_adguard
+                FROM activity_events
+                WHERE ts >= ? {noise_sql}
+                """,
+                (since,),
+            ).fetchone()
+        total_events = int((row["total_events"] or 0) if row else 0)
+        return {
+            "events_per_min": round(total_events / max(1.0, window_seconds / 60.0), 2),
+            "total_events": total_events,
+            "active_devices": int((row["active_devices"] or 0) if row else 0),
+            "active_apps": int((row["active_apps"] or 0) if row else 0),
+            "total_bytes": int((row["total_bytes"] or 0) if row else 0),
+            "by_source": {
+                "dns": int((row["src_dns"] or 0) if row else 0),
+                "sniffer": int((row["src_sniffer"] or 0) if row else 0),
+                "adguard": int((row["src_adguard"] or 0) if row else 0),
+            },
+        }
 
     def get_bandwidth_history(self, interface: str = "all", window_seconds: int = 3600) -> list[dict[str, Any]]:
         since = int(time.time()) - max(60, int(window_seconds))
@@ -1743,10 +2150,30 @@ class Database:
             "top_devices": [dict(r) for r in top_dev],
         }
 
-    def get_historical_activity(self, window_seconds: int = 86400) -> dict[str, Any]:
+    def get_historical_activity(
+        self,
+        window_seconds: int = 86400,
+        event_type: str = "all",
+        search: str = "",
+    ) -> dict[str, Any]:
         now = int(time.time())
         since = now - max(60, int(window_seconds))
         start_of_day = now - (now % 86400)
+
+        sess_clauses = ["s.ts >= ?"]
+        sess_params: list[Any] = [since]
+        if event_type and event_type != "all":
+            sess_clauses.append("s.event_type = ?")
+            sess_params.append(event_type)
+        if search:
+            like = f"%{search.strip().lower()}%"
+            sess_clauses.append(
+                "(LOWER(s.ip) LIKE ? OR LOWER(s.details) LIKE ? OR LOWER(s.event_type) LIKE ? "
+                "OR LOWER(COALESCE(d.custom_name, '')) LIKE ? OR LOWER(COALESCE(d.hostname, '')) LIKE ?)"
+            )
+            sess_params.extend([like, like, like, like, like])
+        sess_where = " AND ".join(sess_clauses)
+
         with self._lock:
             recently_offline = self._conn.execute(
                 """
@@ -1770,7 +2197,7 @@ class Database:
                 (start_of_day,),
             ).fetchall()
             sessions = self._conn.execute(
-                """
+                f"""
                 SELECT s.id, s.ip, s.event_type, s.ts, s.details,
                        COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), s.ip) AS device_name,
                        COALESCE(d.device_type, 'unknown') AS device_type,
@@ -1778,12 +2205,30 @@ class Database:
                        COALESCE(d.subnet_label, 'Lokaal LAN') AS subnet_label
                 FROM device_sessions s
                 LEFT JOIN devices d ON d.ip = s.ip
-                WHERE s.ts >= ?
+                WHERE {sess_where}
                 ORDER BY s.ts DESC, s.id DESC
                 LIMIT 100
                 """,
-                (since,),
+                sess_params,
             ).fetchall()
+            dev_summary = self._conn.execute(
+                """
+                SELECT SUM(CASE WHEN status = 'offline' OR (is_online = 0 AND COALESCE(status, 'offline') != 'recently_disconnected') THEN 1 ELSE 0 END) AS offline_count,
+                       SUM(CASE WHEN status = 'recently_disconnected' THEN 1 ELSE 0 END) AS recently_disconnected_count,
+                       SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) AS seen_today_count
+                FROM devices
+                """,
+                (start_of_day,),
+            ).fetchone()
+            sess_total = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM device_sessions s
+                LEFT JOIN devices d ON d.ip = s.ip
+                WHERE {sess_where}
+                """,
+                sess_params,
+            ).fetchone()["cnt"]
 
         def _enrich(row: sqlite3.Row) -> dict[str, Any]:
             d = dict(row)
@@ -1794,6 +2239,12 @@ class Database:
             "recently_offline": [_enrich(r) for r in recently_offline],
             "seen_today": [_enrich(r) for r in seen_today],
             "sessions": [dict(r) for r in sessions],
+            "summary": {
+                "offline_count": int((dev_summary["offline_count"] or 0) if dev_summary else 0),
+                "recently_disconnected_count": int((dev_summary["recently_disconnected_count"] or 0) if dev_summary else 0),
+                "seen_today_count": int((dev_summary["seen_today_count"] or 0) if dev_summary else 0),
+                "session_events_count": int(sess_total or 0),
+            },
         }
 
     def get_overview(self, window_seconds: int = 86400, hide_noise: bool = True) -> dict[str, Any]:
@@ -1833,7 +2284,13 @@ class Database:
             dev_counts = self._conn.execute(
                 """
                 SELECT COUNT(*) AS total_devices,
-                       SUM(CASE WHEN is_online = 1 THEN 1 ELSE 0 END) AS online_devices
+                       SUM(CASE WHEN is_online = 1 THEN 1 ELSE 0 END) AS online_devices,
+                       SUM(CASE WHEN subnet_zone = 'inner_lan' THEN 1 ELSE 0 END) AS inner_lan,
+                       SUM(CASE WHEN subnet_zone = 'outer_nat' THEN 1 ELSE 0 END) AS outer_nat,
+                       SUM(CASE WHEN subnet_zone = 'docker' THEN 1 ELSE 0 END) AS docker,
+                       SUM(CASE WHEN status = 'recently_disconnected' THEN 1 ELSE 0 END) AS recently_disconnected,
+                       SUM(CASE WHEN status = 'offline' OR (is_online = 0 AND COALESCE(status, 'offline') != 'recently_disconnected') THEN 1 ELSE 0 END) AS offline,
+                       SUM(CASE WHEN COALESCE(custom_name, '') = '' AND COALESCE(hostname, '') = '' THEN 1 ELSE 0 END) AS unnamed_count
                 FROM devices
                 """
             ).fetchone()
@@ -1862,16 +2319,73 @@ class Database:
             bw_peak = self._conn.execute(
                 """
                 SELECT MAX(rx_bps) AS peak_rx_bps, MAX(tx_bps) AS peak_tx_bps,
-                       AVG(rx_bps) AS avg_rx_bps, AVG(tx_bps) AS avg_tx_bps
+                       AVG(rx_bps) AS avg_rx_bps, AVG(tx_bps) AS avg_tx_bps,
+                       COALESCE(SUM(rx_bytes_delta), 0) AS total_rx_bytes,
+                       COALESCE(SUM(tx_bytes_delta), 0) AS total_tx_bytes,
+                       AVG(rx_pps) AS avg_rx_pps,
+                       AVG(tx_pps) AS avg_tx_pps
                 FROM bandwidth_samples
                 WHERE interface = 'all' AND ts >= ?
                 """,
                 (since,),
             ).fetchone()
 
+            dns_snap = self._conn.execute(
+                """
+                SELECT COUNT(*) AS total_queries,
+                       SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END) AS blocked_count,
+                       SUM(CASE WHEN rcode = 'NXDOMAIN' THEN 1 ELSE 0 END) AS nxdomain_count,
+                       AVG(response_ms) AS avg_response_ms
+                FROM dns_queries
+                WHERE ts >= ?
+                """,
+                (since,),
+            ).fetchone()
+
+            dev_win_rows = self._conn.execute(
+                f"""
+                SELECT src_ip,
+                       COUNT(*) AS window_events,
+                       COALESCE(SUM(bytes), 0) AS window_bytes,
+                       COALESCE(SUM(CASE WHEN direction = 'in' THEN bytes ELSE 0 END), 0) AS window_bytes_in,
+                       COALESCE(SUM(CASE WHEN direction != 'in' THEN bytes ELSE 0 END), 0) AS window_bytes_out
+                FROM activity_events
+                WHERE ts >= ? {noise_filter}
+                GROUP BY src_ip
+                """,
+                (since,),
+            ).fetchall()
+
+        dev_win_map = {
+            r["src_ip"]: {
+                "window_events": int(r["window_events"] or 0),
+                "window_bytes": int(r["window_bytes"] or 0),
+                "window_bytes_in": int(r["window_bytes_in"] or 0),
+                "window_bytes_out": int(r["window_bytes_out"] or 0),
+            }
+            for r in dev_win_rows
+        }
+
         top_apps = self.get_top_apps(window_seconds=window_seconds, hide_noise=hide_noise, limit=12)
-        devices = self.get_devices()[:10]
-        bw_history = self.get_bandwidth_history(interface="all", window_seconds=min(window_seconds, 3600))
+        all_devices = self.get_devices()
+        for d in all_devices:
+            w = dev_win_map.get(d["ip"])
+            d["window_events"] = w["window_events"] if w else 0
+            d["window_bytes"] = w["window_bytes"] if w else 0
+            d["window_bytes_in"] = w["window_bytes_in"] if w else 0
+            d["window_bytes_out"] = w["window_bytes_out"] if w else 0
+        all_devices.sort(
+            key=lambda d: (
+                d["window_events"] == 0 and d["window_bytes"] == 0,
+                -d["window_bytes"],
+                -d["window_events"],
+                not bool(d.get("is_online")),
+                -(d.get("query_count") or 0),
+            )
+        )
+        devices = all_devices[:12]
+
+        bw_history = self.get_bandwidth_history(interface="all", window_seconds=window_seconds)
         health = self.get_health_summary(window_seconds=86400)
         alert_counts = self.get_open_alert_counts()
         recent_alerts = self.get_alerts(status="open", limit=5)
@@ -1888,13 +2402,31 @@ class Database:
                 "noise_events": noise_count_row["cnt"] if noise_count_row else 0,
                 "total_devices": dev_counts["total_devices"] if dev_counts else 0,
                 "online_devices": (dev_counts["online_devices"] or 0) if dev_counts else 0,
+                "device_breakdown": {
+                    "inner_lan": int((dev_counts["inner_lan"] or 0) if dev_counts else 0),
+                    "outer_nat": int((dev_counts["outer_nat"] or 0) if dev_counts else 0),
+                    "docker": int((dev_counts["docker"] or 0) if dev_counts else 0),
+                    "recently_disconnected": int((dev_counts["recently_disconnected"] or 0) if dev_counts else 0),
+                    "offline": int((dev_counts["offline"] or 0) if dev_counts else 0),
+                    "unnamed_count": int((dev_counts["unnamed_count"] or 0) if dev_counts else 0),
+                },
                 "current_rx_bps": bw_latest["rx_bps"] if bw_latest else 0.0,
                 "current_tx_bps": bw_latest["tx_bps"] if bw_latest else 0.0,
                 "peak_rx_bps": (bw_peak["peak_rx_bps"] or 0.0) if bw_peak else 0.0,
                 "peak_tx_bps": (bw_peak["peak_tx_bps"] or 0.0) if bw_peak else 0.0,
                 "avg_rx_bps": round((bw_peak["avg_rx_bps"] or 0.0), 1) if bw_peak else 0.0,
                 "avg_tx_bps": round((bw_peak["avg_tx_bps"] or 0.0), 1) if bw_peak else 0.0,
+                "total_rx_bytes": int((bw_peak["total_rx_bytes"] or 0) if bw_peak else 0),
+                "total_tx_bytes": int((bw_peak["total_tx_bytes"] or 0) if bw_peak else 0),
+                "avg_rx_pps": round(float(bw_peak["avg_rx_pps"] or 0.0), 1) if bw_peak else 0.0,
+                "avg_tx_pps": round(float(bw_peak["avg_tx_pps"] or 0.0), 1) if bw_peak else 0.0,
                 "open_alerts": alert_counts["total"],
+            },
+            "dns_snapshot": {
+                "total_queries": int((dns_snap["total_queries"] or 0) if dns_snap else 0),
+                "blocked_count": int((dns_snap["blocked_count"] or 0) if dns_snap else 0),
+                "nxdomain_count": int((dns_snap["nxdomain_count"] or 0) if dns_snap else 0),
+                "avg_response_ms": round(float(dns_snap["avg_response_ms"]), 1) if (dns_snap and dns_snap["avg_response_ms"] is not None) else None,
             },
             "top_apps": top_apps,
             "top_devices": devices,
@@ -1903,6 +2435,46 @@ class Database:
             "health": health,
             "alert_counts": alert_counts,
             "recent_alerts": recent_alerts,
+        }
+
+    def get_db_stats(self) -> dict[str, Any]:
+        table_names = (
+            "devices",
+            "activity_events",
+            "bandwidth_samples",
+            "dns_queries",
+            "health_samples",
+            "device_sessions",
+            "alerts",
+        )
+        tables: dict[str, int] = {}
+        with self._lock:
+            for tbl in table_names:
+                cnt = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()["cnt"]
+                tables[tbl] = int(cnt or 0)
+            ev_bounds = self._conn.execute(
+                "SELECT MIN(ts) AS oldest_ts, MAX(ts) AS newest_ts FROM activity_events"
+            ).fetchone()
+            jm_row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            journal_mode = str(jm_row[0]) if jm_row else "unknown"
+
+        db_size_mb: float | None = None
+        wal_size_mb: float | None = None
+        try:
+            if os.path.isfile(self.db_path):
+                db_size_mb = round(os.path.getsize(self.db_path) / (1024**2), 2)
+            wal_path = f"{self.db_path}-wal"
+            wal_size_mb = round(os.path.getsize(wal_path) / (1024**2), 2) if os.path.isfile(wal_path) else 0.0
+        except OSError:
+            pass
+
+        return {
+            "tables": tables,
+            "oldest_event_ts": ev_bounds["oldest_ts"] if ev_bounds else None,
+            "newest_event_ts": ev_bounds["newest_ts"] if ev_bounds else None,
+            "db_size_mb": db_size_mb,
+            "wal_size_mb": wal_size_mb,
+            "journal_mode": journal_mode,
         }
 
     def prune_old_data(self, retention_days: int = 30) -> int:

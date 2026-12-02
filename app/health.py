@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import glob
 import logging
 import os
+import platform
 import re
 import shutil
+import socket
 import subprocess
 import time
 from typing import Any
 
 from .alerts import AlertEngine
-from .config import Settings
+from .config import Settings, get_interface_ipv4
 from .database import Database
 
 logger = logging.getLogger("netscope.health")
@@ -145,13 +148,16 @@ class SystemMonitor:
         scanner: Any,
         docker_monitor: Any,
         start_ts: float,
+        iface_monitor: Any = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.scanner = scanner
         self.docker_monitor = docker_monitor
         self.start_ts = start_ts
+        self.iface_monitor = iface_monitor
         self._prev_cpu: tuple[int, int] | None = None
+        self._history: list[dict[str, Any]] = []
 
     def _read_cpu_pct(self) -> float | None:
         try:
@@ -176,6 +182,15 @@ class SystemMonitor:
             return None
 
     def _read_mem_info(self) -> dict[str, Any]:
+        empty = {
+            "total_mb": None,
+            "used_mb": None,
+            "used_pct": None,
+            "cached_mb": None,
+            "swap_total_mb": None,
+            "swap_used_mb": None,
+            "swap_used_pct": None,
+        }
         try:
             info: dict[str, int] = {}
             with open("/proc/meminfo", "r", encoding="utf-8") as f:
@@ -183,33 +198,132 @@ class SystemMonitor:
                     if ":" not in line:
                         continue
                     k, v = line.split(":", 1)
-                    num = int(v.strip().split()[0])
+                    parts = v.strip().split()
+                    if not parts:
+                        continue
+                    num = int(parts[0])
                     info[k] = num
             total_kb = info.get("MemTotal", 0)
             avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
             if total_kb <= 0:
-                return {"total_mb": None, "used_mb": None, "used_pct": None}
+                return empty
             used_kb = max(0, total_kb - avail_kb)
+            cached_kb = info.get("Cached")
+            swap_total_kb = info.get("SwapTotal", 0)
+            swap_free_kb = info.get("SwapFree", 0)
+            swap_used_kb = max(0, swap_total_kb - swap_free_kb)
             return {
                 "total_mb": round(total_kb / 1024.0, 1),
                 "used_mb": round(used_kb / 1024.0, 1),
                 "used_pct": round((used_kb / total_kb) * 100.0, 1),
+                "cached_mb": round(cached_kb / 1024.0, 1) if cached_kb is not None else None,
+                "swap_total_mb": round(swap_total_kb / 1024.0, 1),
+                "swap_used_mb": round(swap_used_kb / 1024.0, 1),
+                "swap_used_pct": round((swap_used_kb / swap_total_kb) * 100.0, 1) if swap_total_kb > 0 else 0.0,
             }
         except (OSError, ValueError):
-            return {"total_mb": None, "used_mb": None, "used_pct": None}
+            return empty
+
+    def _read_os_name(self) -> str | None:
+        try:
+            with open("/etc/os-release", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("PRETTY_NAME="):
+                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            return val
+        except OSError:
+            pass
+        sys_name = platform.system()
+        return sys_name or None
+
+    def _read_host_uptime_seconds(self) -> int | None:
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as f:
+                first = f.read().strip().split()[0]
+            return int(float(first))
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _read_loadavg(self) -> list[float] | None:
+        try:
+            if hasattr(os, "getloadavg"):
+                la = os.getloadavg()
+                return [round(float(x), 2) for x in la]
+        except (OSError, AttributeError):
+            pass
+        return None
+
+    def _read_cpu_temp_c(self) -> float | None:
+        preferred: list[float] = []
+        fallback: list[float] = []
+        try:
+            for temp_path in sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")):
+                try:
+                    with open(temp_path, "r", encoding="utf-8") as f:
+                        raw = int(f.read().strip())
+                except (OSError, ValueError):
+                    continue
+                c = raw / 1000.0 if raw > 1000 else float(raw)
+                if not (10.0 <= c <= 120.0):
+                    continue
+                zone_dir = os.path.dirname(temp_path)
+                ztype = ""
+                try:
+                    with open(os.path.join(zone_dir, "type"), "r", encoding="utf-8") as tf:
+                        ztype = tf.read().strip().lower()
+                except OSError:
+                    pass
+                if any(k in ztype for k in ("x86_pkg_temp", "cpu", "coretemp", "k10temp", "tctl")):
+                    preferred.append(c)
+                else:
+                    fallback.append(c)
+        except OSError:
+            return None
+        chosen = preferred[0] if preferred else (fallback[0] if fallback else None)
+        return round(chosen, 1) if chosen is not None else None
 
     def _read_iface_info(self, iface: str) -> dict[str, Any] | None:
         if not iface:
             return None
+        live = (getattr(self.iface_monitor, "current", None) or {}).get(iface) or {}
+        ipv4 = get_interface_ipv4(iface)
+
         base = f"/sys/class/net/{iface}"
         if not os.path.isdir(base):
-            return {"name": iface, "state": "missing", "speed_mbps": None, "mtu": None, "mac": None}
+            return {
+                "name": iface,
+                "state": "missing",
+                "speed_mbps": None,
+                "mtu": None,
+                "mac": None,
+                "ipv4": ipv4,
+                "rx_bytes": live.get("rx_bytes_total"),
+                "tx_bytes": live.get("tx_bytes_total"),
+                "rx_errors": None,
+                "tx_errors": None,
+                "rx_dropped": None,
+                "tx_dropped": None,
+                "rx_bps": live.get("rx_bps"),
+                "tx_bps": live.get("tx_bps"),
+                "rx_pps": live.get("rx_pps"),
+                "tx_pps": live.get("tx_pps"),
+            }
 
         def _read_str(p: str) -> str | None:
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     return f.read().strip()
             except OSError:
+                return None
+
+        def _read_int(p: str) -> int | None:
+            raw = _read_str(p)
+            if raw is None:
+                return None
+            try:
+                return int(raw)
+            except ValueError:
                 return None
 
         state = _read_str(f"{base}/operstate") or "unknown"
@@ -225,12 +339,24 @@ class SystemMonitor:
         mtu_raw = _read_str(f"{base}/mtu")
         mtu = int(mtu_raw) if (mtu_raw and mtu_raw.isdigit()) else None
         mac = _read_str(f"{base}/address")
+        stats_dir = f"{base}/statistics"
         return {
             "name": iface,
             "state": state,
             "speed_mbps": speed_mbps,
             "mtu": mtu,
             "mac": mac,
+            "ipv4": ipv4,
+            "rx_bytes": _read_int(f"{stats_dir}/rx_bytes"),
+            "tx_bytes": _read_int(f"{stats_dir}/tx_bytes"),
+            "rx_errors": _read_int(f"{stats_dir}/rx_errors"),
+            "tx_errors": _read_int(f"{stats_dir}/tx_errors"),
+            "rx_dropped": _read_int(f"{stats_dir}/rx_dropped"),
+            "tx_dropped": _read_int(f"{stats_dir}/tx_dropped"),
+            "rx_bps": live.get("rx_bps"),
+            "tx_bps": live.get("tx_bps"),
+            "rx_pps": live.get("rx_pps"),
+            "tx_pps": live.get("tx_pps"),
         }
 
     def collect(self) -> dict[str, Any]:
@@ -264,7 +390,31 @@ class SystemMonitor:
                 if info:
                     ifaces.append(info)
 
+        try:
+            hostname: str | None = socket.gethostname() or None
+        except OSError:
+            hostname = None
+
+        now_ts = int(time.time())
+        self._history.append(
+            {
+                "ts": now_ts,
+                "cpu_pct": cpu_pct,
+                "mem_used_pct": mem.get("used_pct"),
+            }
+        )
+        if len(self._history) > 60:
+            self._history = self._history[-60:]
+
         return {
+            "hostname": hostname,
+            "kernel": platform.release() or None,
+            "os_name": self._read_os_name(),
+            "arch": platform.machine() or None,
+            "cpu_cores": os.cpu_count(),
+            "loadavg": self._read_loadavg(),
+            "host_uptime_seconds": self._read_host_uptime_seconds(),
+            "cpu_temp_c": self._read_cpu_temp_c(),
             "cpu_pct": cpu_pct,
             "memory": mem,
             "disk": {
@@ -283,5 +433,6 @@ class SystemMonitor:
                 "last_error": getattr(self.scanner, "last_error", ""),
                 "last_count": getattr(self.scanner, "last_scan_count", 0),
             },
+            "history": list(self._history),
             "api_health": "ok",
         }

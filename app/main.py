@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .alerts import AlertEngine
-from .app_catalog import list_catalog
+from .app_catalog import APPS, list_catalog
 from .bandwidth import DockerMonitor, InterfaceMonitor
 from .config import Settings, classify_subnet, load_settings, resolve_dns_bind_ip
 from .database import Database
@@ -46,6 +46,12 @@ class AlertPatch(BaseModel):
     status: str
 
 
+class AlertBulkUpdate(BaseModel):
+    from_status: str = "open"
+    to_status: str = "acknowledged"
+    severity: str = "all"
+
+
 class NetScopeRuntime:
     """Bundelt alle runtime-componenten en achtergrondtaken."""
 
@@ -59,6 +65,8 @@ class NetScopeRuntime:
         self.event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4096)
         self.dns_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4096)
         self.ws_clients: set[WebSocket] = set()
+        self._device_name_cache: dict[str, str] = {}
+        self._device_name_cache_ts: float = 0.0
 
         self.docker_monitor = DockerMonitor(settings)
         self.iface_monitor = InterfaceMonitor(settings, self.db, alert_engine=self.alert_engine)
@@ -76,6 +84,7 @@ class NetScopeRuntime:
             self.scanner,
             self.docker_monitor,
             self.start_ts,
+            iface_monitor=self.iface_monitor,
         )
         self.sniffer = PacketSniffer(
             settings,
@@ -96,6 +105,18 @@ class NetScopeRuntime:
 
         self._tasks: list[asyncio.Task[Any]] = []
         self._running = False
+
+    def _refresh_device_name_cache_sync(self) -> None:
+        try:
+            devs = self.db.get_devices()
+            self._device_name_cache = {
+                str(d["ip"]): str(d.get("display_name") or d["ip"])
+                for d in devs
+                if d.get("ip")
+            }
+            self._device_name_cache_ts = time.monotonic()
+        except Exception:
+            pass
 
     def _on_mdns_hostname(self, ip: str, hostname: str, mac: str = "") -> None:
         if not ip or not hostname:
@@ -139,7 +160,28 @@ class NetScopeRuntime:
 
             if batch:
                 await asyncio.to_thread(self.db.record_events_batch, batch)
-                await self._broadcast_ws({"type": "events", "items": batch[-20:]})
+                if self.ws_clients:
+                    tail = batch[-20:]
+                    now_mono = time.monotonic()
+                    missing_ip = any(
+                        str(ev.get("src_ip") or "") not in self._device_name_cache
+                        for ev in tail
+                        if ev.get("src_ip")
+                    )
+                    if (now_mono - self._device_name_cache_ts) > 30.0 or (
+                        missing_ip and (now_mono - self._device_name_cache_ts) > 5.0
+                    ):
+                        await asyncio.to_thread(self._refresh_device_name_cache_sync)
+                    enriched_items: list[dict[str, Any]] = []
+                    for ev in tail:
+                        item = dict(ev)
+                        aid = str(item.get("app_id") or "other")
+                        meta = APPS.get(aid, APPS["other"])
+                        item["color"] = meta["color"]
+                        src_ip = str(item.get("src_ip") or "")
+                        item["device_name"] = self._device_name_cache.get(src_ip, src_ip)
+                        enriched_items.append(item)
+                    await self._broadcast_ws({"type": "events", "items": enriched_items})
 
     async def _dns_writer_loop(self) -> None:
         while self._running:
@@ -204,7 +246,9 @@ class NetScopeRuntime:
             self.docker_monitor.containers = get_demo_containers()
             self.docker_monitor.status = {"enabled": True, "connected": True, "count": 2, "error": ""}
             self.iface_monitor.current = {
-                "all": {"interface": "all", "rx_bps": 18_500_000.0, "tx_bps": 3_400_000.0, "rx_pps": 1880.0, "tx_pps": 530.0}
+                "all": {"interface": "all", "rx_bps": 18_500_000.0, "tx_bps": 3_400_000.0, "rx_pps": 1880.0, "tx_pps": 530.0},
+                "enp2s0": {"interface": "enp2s0", "rx_bps": 18_500_000.0, "tx_bps": 3_400_000.0, "rx_pps": 1880.0, "tx_pps": 530.0},
+                "pterodactyl0": {"interface": "pterodactyl0", "rx_bps": 1_830_000.0, "tx_bps": 4_060_000.0, "rx_pps": 410.0, "tx_pps": 620.0},
             }
         else:
             await self.dns_forwarder.start()
@@ -258,13 +302,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await rt.stop()
 
-    app = FastAPI(title="NetScope", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="NetScope", version="2.1.0", lifespan=lifespan)
 
     if os.path.isdir(STATIC_DIR):
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     def _rt() -> NetScopeRuntime:
         return app.state.rt
+
+    def _scanner_status(rt: NetScopeRuntime) -> dict[str, Any]:
+        return {
+            "last_scan_ts": getattr(rt.scanner, "last_scan_ts", 0),
+            "last_duration_ms": getattr(rt.scanner, "last_duration_ms", None),
+            "scan_failures": getattr(rt.scanner, "scan_failures", 0),
+            "last_error": getattr(rt.scanner, "last_error", ""),
+            "last_count": getattr(rt.scanner, "last_scan_count", 0),
+        }
+
+    def _sanitized_config(rt: NetScopeRuntime) -> dict[str, Any]:
+        s = rt.settings
+        return {
+            "web_port": s.web_port,
+            "interface_1": s.interface_1,
+            "interface_2": s.interface_2,
+            "local_subnet": s.local_subnet,
+            "upstream_subnet": s.upstream_subnet,
+            "docker_subnet": s.docker_subnet,
+            "inner_gateway": s.inner_gateway,
+            "outer_gateway": s.outer_gateway,
+            "enable_dns_monitor": s.enable_dns_monitor,
+            "dns_bind_ip": rt.dns_forwarder.status.get("bind_ip") or s.dns_bind_ip,
+            "dns_port": s.dns_port,
+            "upstream_dns": s.upstream_dns,
+            "monitor_docker": s.monitor_docker,
+            "adguard_configured": bool(s.adguard_url),
+            "retention_days": s.retention_days,
+            "default_lang": s.default_lang,
+            "demo_mode": s.demo_mode,
+        }
+
+    def _pipeline_status(rt: NetScopeRuntime) -> dict[str, Any]:
+        return {
+            "event_queue_size": rt.event_queue.qsize(),
+            "event_queue_max": rt.event_queue.maxsize,
+            "dns_queue_size": rt.dns_queue.qsize(),
+            "dns_queue_max": rt.dns_queue.maxsize,
+            "domain_cache_size": len(rt.domain_cache._data),
+            "domain_cache_max": rt.domain_cache._max_size,
+            "dns_wire_cache_size": len(rt.dns_forwarder._wire_cache),
+            "ws_clients": len(rt.ws_clients),
+        }
+
+    def _tasks_status(rt: NetScopeRuntime) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": t.get_name(),
+                "running": not t.done(),
+                "done": t.done(),
+            }
+            for t in rt._tasks
+        ]
 
     @app.get("/")
     async def index():
@@ -278,7 +375,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rt = _rt()
         return {
             "status": "ok",
-            "version": "2.0.0",
+            "version": "2.1.0",
             "demo_mode": rt.settings.demo_mode,
             "ts": int(time.time()),
         }
@@ -314,7 +411,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         rt = _rt()
         items = await asyncio.to_thread(rt.db.get_top_apps, window, hide_noise, category, search, limit, sort)
-        return {"apps": items, "total": len(items)}
+        summary = await asyncio.to_thread(rt.db.get_apps_summary, window, hide_noise)
+        return {
+            "apps": items,
+            "total": len(items),
+            "summary": summary,
+            "category_counts": summary["category_counts"],
+        }
 
     @app.get("/api/apps/{app_id}")
     async def app_detail(app_id: str, window: int = Query(default=86400, ge=60, le=2592000)):
@@ -329,9 +432,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         rt = _rt()
         items = await asyncio.to_thread(rt.db.get_devices, zone, search, status)
+        counts = await asyncio.to_thread(rt.db.get_device_counts)
         return {
             "devices": items,
             "total": len(items),
+            "counts": counts,
             "last_scan_ts": rt.scanner.last_scan_ts,
         }
 
@@ -411,6 +516,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Apparaat niet gevonden")
+        rt._device_name_cache[ip] = updated.get("custom_name") or updated.get("hostname") or ip
         return {"device": updated}
 
     @app.get("/api/activity")
@@ -421,15 +527,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         device_ip: str = Query(default="all"),
         search: str = Query(default=""),
         source: str = Query(default="all"),
+        direction: str = Query(default="all"),
     ):
         rt = _rt()
-        items = await asyncio.to_thread(rt.db.get_activity, limit, hide_noise, app_id, device_ip, search, source)
-        return {"events": items, "total": len(items)}
+        items = await asyncio.to_thread(
+            rt.db.get_activity, limit, hide_noise, app_id, device_ip, search, source, direction
+        )
+        summary = await asyncio.to_thread(rt.db.get_activity_summary, 900, hide_noise)
+        return {"events": items, "total": len(items), "summary": summary}
 
     @app.get("/api/history")
-    async def history(window: int = Query(default=86400, ge=60, le=2592000)):
+    async def history(
+        window: int = Query(default=86400, ge=60, le=2592000),
+        event_type: str = Query(default="all"),
+        search: str = Query(default=""),
+    ):
         rt = _rt()
-        return await asyncio.to_thread(rt.db.get_historical_activity, window)
+        return await asyncio.to_thread(rt.db.get_historical_activity, window, event_type, search)
 
     @app.get("/api/bandwidth")
     async def bandwidth(
@@ -463,9 +577,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         search: str = Query(default=""),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
+        bucket_start: int | None = Query(default=None),
+        bucket_end: int | None = Query(default=None),
     ):
         rt = _rt()
-        return await asyncio.to_thread(
+        data = await asyncio.to_thread(
             rt.db.get_dns_analytics,
             window,
             device_ip,
@@ -474,18 +590,111 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             search,
             limit,
             offset,
+            bucket_start,
+            bucket_end,
         )
+        data["dns_status"] = rt.dns_forwarder.status
+        data["adguard_status"] = rt.adguard_sync.status
+        return data
 
     @app.get("/api/alerts")
     async def alerts(
         status: str = Query(default="all"),
         severity: str = Query(default="all"),
         limit: int = Query(default=100, ge=1, le=500),
+        category: str = Query(default="all"),
+        search: str = Query(default=""),
     ):
         rt = _rt()
-        items = await asyncio.to_thread(rt.db.get_alerts, status, severity, limit)
+        items = await asyncio.to_thread(rt.db.get_alerts, status, severity, limit, category, search)
         counts = await asyncio.to_thread(rt.db.get_open_alert_counts)
-        return {"alerts": items, "counts": counts}
+        summary = await asyncio.to_thread(rt.db.get_alert_summary)
+        rules = [
+            {
+                "id": "new_device",
+                "category": "new_device",
+                "severity": "info",
+                "is_confirmed": True,
+                "enabled": True,
+                "baseline_ready": bool(rt.alert_engine.baseline_ready),
+                "threshold": "Nieuw apparaat buiten Docker na baseline-scan",
+                "cooldown_seconds": 86400,
+            },
+            {
+                "id": "ip_conflict",
+                "category": "ip_conflict",
+                "severity": "warning",
+                "is_confirmed": True,
+                "enabled": True,
+                "baseline_ready": True,
+                "threshold": "MAC-adres gewijzigd op bekend IP-adres",
+                "cooldown_seconds": 3600,
+            },
+            {
+                "id": "wan_outage",
+                "category": "wan_outage",
+                "severity": "critical",
+                "is_confirmed": True,
+                "enabled": True,
+                "baseline_ready": True,
+                "threshold": "2 opeenvolgende mislukte WAN-pings (1.1.1.1)",
+                "cooldown_seconds": 900,
+            },
+            {
+                "id": "double_nat",
+                "category": "double_nat",
+                "severity": "info",
+                "is_confirmed": True,
+                "enabled": True,
+                "baseline_ready": True,
+                "threshold": "2 opeenvolgende privé-router hops gedetecteerd",
+                "cooldown_seconds": 604800,
+            },
+            {
+                "id": "dns_anomaly",
+                "category": "dns_anomaly",
+                "severity": "warning",
+                "is_confirmed": False,
+                "enabled": True,
+                "baseline_ready": True,
+                "threshold": ">= 25 NXDOMAIN queries per client binnen 5 min",
+                "cooldown_seconds": 1800,
+            },
+            {
+                "id": "port_scan_pattern",
+                "category": "port_scan_pattern",
+                "severity": "warning",
+                "is_confirmed": False,
+                "enabled": True,
+                "baseline_ready": True,
+                "threshold": ">= 20 unieke doelpoorten binnen 60s naar 1 host",
+                "cooldown_seconds": 1800,
+            },
+            {
+                "id": "traffic_spike",
+                "category": "traffic_spike",
+                "severity": "info",
+                "is_confirmed": False,
+                "enabled": True,
+                "baseline_ready": True,
+                "threshold": "3x opeenvolgend > 5x gem. (min 25 Mbps DL / 15 Mbps UL)",
+                "cooldown_seconds": 1800,
+            },
+        ]
+        return {"alerts": items, "counts": counts, "summary": summary, "rules": rules}
+
+    @app.post("/api/alerts/bulk")
+    async def bulk_alerts(body: AlertBulkUpdate):
+        rt = _rt()
+        if body.to_status not in ("open", "acknowledged", "resolved", "dismissed"):
+            raise HTTPException(status_code=400, detail="Ongeldige doelstatus")
+        if body.from_status not in ("open", "acknowledged", "resolved", "dismissed", "all", "active"):
+            raise HTTPException(status_code=400, detail="Ongeldige bronstatus")
+        updated = await asyncio.to_thread(
+            rt.db.bulk_update_alerts, body.from_status, body.to_status, body.severity
+        )
+        counts = await asyncio.to_thread(rt.db.get_open_alert_counts)
+        return {"updated": updated, "counts": counts}
 
     @app.patch("/api/alerts/{alert_id}")
     async def patch_alert(alert_id: int, body: AlertPatch):
@@ -543,34 +752,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/settings")
     async def get_settings():
         rt = _rt()
-        s = rt.settings
+        db_stats = await asyncio.to_thread(rt.db.get_db_stats)
+        scanner_st = _scanner_status(rt)
         return {
-            "config": {
-                "web_port": s.web_port,
-                "interface_1": s.interface_1,
-                "interface_2": s.interface_2,
-                "local_subnet": s.local_subnet,
-                "upstream_subnet": s.upstream_subnet,
-                "docker_subnet": s.docker_subnet,
-                "inner_gateway": s.inner_gateway,
-                "outer_gateway": s.outer_gateway,
-                "enable_dns_monitor": s.enable_dns_monitor,
-                "dns_bind_ip": rt.dns_forwarder.status.get("bind_ip") or s.dns_bind_ip,
-                "dns_port": s.dns_port,
-                "upstream_dns": s.upstream_dns,
-                "monitor_docker": s.monitor_docker,
-                "adguard_configured": bool(s.adguard_url),
-                "retention_days": s.retention_days,
-                "default_lang": s.default_lang,
-                "demo_mode": s.demo_mode,
-            },
+            "version": "2.1.0",
+            "config": _sanitized_config(rt),
             "status": {
                 "dns": rt.dns_forwarder.status,
                 "adguard": rt.adguard_sync.status,
                 "sniffer": rt.sniffer.status_by_iface,
                 "docker": rt.docker_monitor.status,
+                "scanner": scanner_st,
             },
+            "scanner": scanner_st,
+            "db_stats": db_stats,
+            "pipeline": _pipeline_status(rt),
+            "tasks": _tasks_status(rt),
             "catalog_count": len(list_catalog()),
+        }
+
+    @app.post("/api/maintenance/prune")
+    async def maintenance_prune():
+        rt = _rt()
+        pruned = await asyncio.to_thread(rt.db.prune_old_data, rt.settings.retention_days)
+        db_stats = await asyncio.to_thread(rt.db.get_db_stats)
+        return {
+            "pruned": pruned,
+            "retention_days": rt.settings.retention_days,
+            "db_stats": db_stats,
+        }
+
+    @app.get("/api/diagnostics/export")
+    async def diagnostics_export():
+        rt = _rt()
+        db_stats = await asyncio.to_thread(rt.db.get_db_stats)
+        health_summary = await asyncio.to_thread(rt.db.get_health_summary, 86400)
+        alert_counts = await asyncio.to_thread(rt.db.get_open_alert_counts)
+        device_counts = await asyncio.to_thread(rt.db.get_device_counts)
+        system_info = (
+            get_demo_system()
+            if rt.settings.demo_mode
+            else await asyncio.to_thread(rt.system_monitor.collect)
+        )
+        scanner_st = _scanner_status(rt)
+        return {
+            "exported_at": int(time.time()),
+            "version": "2.1.0",
+            "config": _sanitized_config(rt),
+            "status": {
+                "dns": rt.dns_forwarder.status,
+                "adguard": rt.adguard_sync.status,
+                "sniffer": rt.sniffer.status_by_iface,
+                "docker": rt.docker_monitor.status,
+                "scanner": scanner_st,
+            },
+            "pipeline": _pipeline_status(rt),
+            "tasks": _tasks_status(rt),
+            "db_stats": db_stats,
+            "system": system_info,
+            "health": health_summary,
+            "topology": rt.topology.data,
+            "alert_counts": alert_counts,
+            "device_counts": device_counts,
         }
 
     @app.websocket("/ws/live")

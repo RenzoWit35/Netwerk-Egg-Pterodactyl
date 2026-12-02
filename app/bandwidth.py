@@ -230,19 +230,79 @@ class DockerMonitor:
                 or (len(name) == 36 and name.count("-") == 4)
             )
 
+            ports: list[str] = []
+            seen_ports: set[str] = set()
+            for p in c.get("Ports") or []:
+                if not isinstance(p, dict):
+                    continue
+                priv = p.get("PrivatePort")
+                pub = p.get("PublicPort")
+                ptype = str(p.get("Type") or "tcp")
+                if priv is None and pub is None:
+                    continue
+                if pub is not None and priv is not None:
+                    label = f"{pub}->{priv}/{ptype}"
+                else:
+                    label = f"{priv if priv is not None else pub}/{ptype}"
+                if label not in seen_ports:
+                    seen_ports.add(label)
+                    ports.append(label)
+
             rx_bytes = 0
             tx_bytes = 0
             rx_bps = 0.0
             tx_bps = 0.0
+            cpu_pct = 0.0
             mem_mb = 0.0
+            mem_limit_mb = 0.0
+            mem_pct = 0.0
+            pids = 0
+            blk_read_bytes = 0
+            blk_write_bytes = 0
             try:
                 stats = self._docker_get(f"/containers/{cid}/stats?stream=false")
                 net_stats = stats.get("networks") or {}
                 for ns in net_stats.values():
                     rx_bytes += int(ns.get("rx_bytes") or 0)
                     tx_bytes += int(ns.get("tx_bytes") or 0)
-                mem_usage = int((stats.get("memory_stats") or {}).get("usage") or 0)
+
+                cpu_stats = stats.get("cpu_stats") or {}
+                precpu_stats = stats.get("precpu_stats") or {}
+                cpu_total = int((cpu_stats.get("cpu_usage") or {}).get("total_usage") or 0)
+                precpu_total = int((precpu_stats.get("cpu_usage") or {}).get("total_usage") or 0)
+                sys_total = int(cpu_stats.get("system_cpu_usage") or 0)
+                presys_total = int(precpu_stats.get("system_cpu_usage") or 0)
+                cpu_delta = cpu_total - precpu_total
+                sys_delta = sys_total - presys_total
+                online_cpus = int(
+                    cpu_stats.get("online_cpus")
+                    or len((cpu_stats.get("cpu_usage") or {}).get("percpu_usage") or [])
+                    or 1
+                )
+                if cpu_delta > 0 and sys_delta > 0:
+                    cpu_pct = round((cpu_delta / sys_delta) * online_cpus * 100.0, 1)
+
+                mem_stats = stats.get("memory_stats") or {}
+                mem_usage = int(mem_stats.get("usage") or 0)
+                mem_limit = int(mem_stats.get("limit") or 0)
                 mem_mb = round(mem_usage / (1024 * 1024), 1)
+                if mem_limit > 0:
+                    mem_limit_mb = round(mem_limit / (1024 * 1024), 1)
+                    mem_pct = round((mem_usage / mem_limit) * 100.0, 1)
+
+                pids = int((stats.get("pids_stats") or {}).get("current") or 0)
+
+                blk_entries = (stats.get("blkio_stats") or {}).get("io_service_bytes_recursive") or []
+                for entry in blk_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    op = str(entry.get("op") or "").lower()
+                    val = int(entry.get("value") or 0)
+                    if op == "read":
+                        blk_read_bytes += val
+                    elif op == "write":
+                        blk_write_bytes += val
+
                 prev = self._prev_net.get(cid)
                 self._prev_net[cid] = (rx_bytes, tx_bytes, now_mono)
                 if prev is not None:
@@ -267,7 +327,14 @@ class DockerMonitor:
                     "tx_bytes": tx_bytes,
                     "rx_bps": round(rx_bps, 2),
                     "tx_bps": round(tx_bps, 2),
+                    "cpu_pct": cpu_pct,
                     "mem_mb": mem_mb,
+                    "mem_limit_mb": mem_limit_mb,
+                    "mem_pct": mem_pct,
+                    "pids": pids,
+                    "blk_read_bytes": blk_read_bytes,
+                    "blk_write_bytes": blk_write_bytes,
+                    "ports": ports,
                 }
             )
 
