@@ -1,4 +1,4 @@
-"""Ingebouwde LAN DNS-monitor/forwarder en optionele AdGuard Home koppeling."""
+"""Ingebouwde LAN DNS-monitor/forwarder, DNS-analytics en optionele AdGuard Home koppeling."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ import socket
 import struct
 import time
 import urllib.request
+from collections import OrderedDict
 from typing import Any
 
 from .app_catalog import identify_app
 from .config import Settings, classify_subnet, resolve_dns_bind_ip
-from .sniffer import BoundedDomainCache, parse_dns_packet
+from .sniffer import BoundedDomainCache, parse_dns_details
 
 logger = logging.getLogger("netscope.dns")
 
@@ -104,13 +105,18 @@ class DNSForwarder:
         settings: Settings,
         domain_cache: BoundedDomainCache,
         event_queue: asyncio.Queue[dict[str, Any]],
+        dns_queue: asyncio.Queue[dict[str, Any]] | None = None,
+        alert_engine: Any = None,
     ) -> None:
         self.settings = settings
         self.domain_cache = domain_cache
         self.event_queue = event_queue
+        self.dns_queue = dns_queue
+        self.alert_engine = alert_engine
         self._udp_transport: asyncio.DatagramTransport | None = None
         self._tcp_server: asyncio.AbstractServer | None = None
         self._clients_seen: set[str] = set()
+        self._wire_cache: OrderedDict[tuple[str, str], tuple[bytes, float, str]] = OrderedDict()
         self.status: dict[str, Any] = {
             "enabled": settings.enable_dns_monitor,
             "running": False,
@@ -119,6 +125,7 @@ class DNSForwarder:
             "upstreams": [],
             "queries_total": 0,
             "unique_clients": 0,
+            "cache_hits": 0,
             "error": "",
         }
 
@@ -139,7 +146,18 @@ class DNSForwarder:
             candidates.append(clean)
         return candidates or ["1.1.1.1", "9.9.9.9"]
 
-    def _record_query(self, client_ip: str, qname: str, proto: str) -> None:
+    def _emit_records(
+        self,
+        client_ip: str,
+        qname: str,
+        qtype: str,
+        proto: str,
+        dns_server: str,
+        rcode: str,
+        response_summary: str,
+        response_ms: float | None,
+        cached: bool,
+    ) -> None:
         self.status["queries_total"] += 1
         if client_ip not in self._clients_seen:
             self._clients_seen.add(client_ip)
@@ -147,10 +165,12 @@ class DNSForwarder:
 
         if not qname:
             return
+
         app = identify_app(domain=qname, dst_port=53, proto="DNS")
         zone, zlabel = classify_subnet(client_ip, self.settings)
+        now_ts = int(time.time())
         event = {
-            "ts": int(time.time()),
+            "ts": now_ts,
             "src_ip": client_ip,
             "dst_ip": self.status["bind_ip"] or "",
             "dst_port": self.settings.dns_port,
@@ -161,6 +181,7 @@ class DNSForwarder:
             "category": app["category"],
             "is_noise": app["is_noise"],
             "bytes": 128,
+            "direction": "out",
             "source": "dns",
             "subnet_zone": zone,
             "subnet_label": zlabel,
@@ -170,27 +191,107 @@ class DNSForwarder:
         except asyncio.QueueFull:
             pass
 
+        if self.dns_queue is not None:
+            dns_row = {
+                "ts": now_ts,
+                "client_ip": client_ip,
+                "domain": qname,
+                "qtype": qtype,
+                "dns_server": dns_server,
+                "rcode": rcode,
+                "response_summary": response_summary,
+                "response_ms": round(response_ms, 2) if response_ms is not None else None,
+                "cached": cached,
+                "blocked": False,
+                "app_id": app["id"],
+                "source": "dns",
+            }
+            try:
+                self.dns_queue.put_nowait(dns_row)
+            except asyncio.QueueFull:
+                pass
+
+        if rcode == "NXDOMAIN" and self.alert_engine is not None:
+            self.alert_engine.record_nxdomain(client_ip, qname)
+
     async def _forward_query(self, data: bytes, client_ip: str, via_tcp: bool) -> bytes | None:
-        questions, _ = parse_dns_packet(data)
-        qname = questions[0] if questions else ""
-        self._record_query(client_ip, qname, "TCP" if via_tcp else "UDP")
+        qinfo = parse_dns_details(data)
+        qname = qinfo["questions"][0] if qinfo["questions"] else ""
+        qtype = qinfo["qtype"]
+        proto = "TCP" if via_tcp else "UDP"
+        t0 = time.perf_counter()
+
+        # Controleer korte in-memory DNS-cache (max 30s) voor snelle responses
+        if qname and not via_tcp and len(data) >= 12:
+            ckey = (qname, qtype)
+            cached_entry = self._wire_cache.get(ckey)
+            if cached_entry is not None:
+                c_bytes, exp, c_summary = cached_entry
+                if time.monotonic() <= exp and len(c_bytes) >= 12:
+                    self._wire_cache.move_to_end(ckey)
+                    self.status["cache_hits"] += 1
+                    resp = data[:2] + c_bytes[2:]
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self._emit_records(
+                        client_ip,
+                        qname,
+                        qtype,
+                        proto,
+                        self.status["bind_ip"] or "cache",
+                        "NOERROR",
+                        c_summary,
+                        elapsed_ms,
+                        cached=True,
+                    )
+                    return resp
+                self._wire_cache.pop(ckey, None)
 
         upstreams = self._select_upstreams(qname, self.status["bind_ip"])
+        used_upstream = upstreams[0] if upstreams else ""
         for upstream in upstreams:
             try:
+                used_upstream = upstream
                 if via_tcp:
                     resp = await _forward_tcp(upstream, data)
                 else:
                     resp = await _forward_udp(upstream, data)
-                    # Als TC (truncated) flag aanstaat, opnieuw via TCP
                     if len(resp) >= 4 and (resp[2] & 0x02):
                         resp = await _forward_tcp(upstream, data)
-                _, answers = parse_dns_packet(resp)
-                for rname, rip in answers:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                rinfo = parse_dns_details(resp)
+                for rname, rip in rinfo["a_records"]:
                     self.domain_cache.set(rip, rname)
+
+                # Cache succesvolle UDP-antwoorden kort (max 30s)
+                if (
+                    qname
+                    and not via_tcp
+                    and rinfo["rcode"] == "NOERROR"
+                    and rinfo["min_ttl"] > 0
+                    and len(resp) <= 512
+                ):
+                    ttl = min(30.0, float(rinfo["min_ttl"]))
+                    self._wire_cache[(qname, qtype)] = (resp, time.monotonic() + ttl, rinfo["response_summary"])
+                    while len(self._wire_cache) > 2048:
+                        self._wire_cache.popitem(last=False)
+
+                self._emit_records(
+                    client_ip,
+                    qname,
+                    qtype,
+                    proto,
+                    upstream,
+                    rinfo["rcode"],
+                    rinfo["response_summary"],
+                    elapsed_ms,
+                    cached=False,
+                )
                 return resp
             except Exception:
                 continue
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._emit_records(client_ip, qname, qtype, proto, used_upstream, "SERVFAIL", "Upstream timeout", elapsed_ms, cached=False)
         return None
 
     async def _handle_udp(
@@ -204,7 +305,6 @@ class DNSForwarder:
         if resp is not None:
             transport.sendto(resp, addr)
         elif len(data) >= 12:
-            # SERVFAIL fallback antwoord
             txid = data[:2]
             flags = struct.pack("!H", 0x8182)
             servfail = txid + flags + data[4:6] + b"\x00\x00\x00\x00\x00\x00" + data[12:]
@@ -294,9 +394,11 @@ class AdGuardSync:
         self,
         settings: Settings,
         event_queue: asyncio.Queue[dict[str, Any]],
+        dns_queue: asyncio.Queue[dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings
         self.event_queue = event_queue
+        self.dns_queue = dns_queue
         self.running = False
         self._last_seen_key = ""
         self.status: dict[str, Any] = {
@@ -325,24 +427,26 @@ class AdGuardSync:
                 items = await asyncio.to_thread(self._fetch_querylog)
                 self.status["connected"] = True
                 self.status["error"] = ""
-                new_items: list[tuple[str, str, str]] = []
+                new_items: list[tuple[str, str, str, dict[str, Any]]] = []
                 for entry in items:
-                    qname = str((entry.get("question") or {}).get("name") or "").lower().rstrip(".")
+                    qinfo = entry.get("question") or {}
+                    qname = str(qinfo.get("name") or "").lower().rstrip(".")
                     client = str(entry.get("client") or "").strip()
                     t_str = str(entry.get("time") or "")
                     key = f"{t_str}|{client}|{qname}"
                     if key == self._last_seen_key:
                         break
                     if qname and client:
-                        new_items.append((key, client, qname))
+                        new_items.append((key, client, qname, entry))
 
                 if new_items:
                     self._last_seen_key = new_items[0][0]
-                    for _, client, qname in reversed(new_items):
+                    for _, client, qname, entry in reversed(new_items):
                         app = identify_app(domain=qname, dst_port=53, proto="DNS")
                         zone, zlabel = classify_subnet(client, self.settings)
+                        now_ts = int(time.time())
                         ev = {
-                            "ts": int(time.time()),
+                            "ts": now_ts,
                             "src_ip": client,
                             "dst_ip": "",
                             "dst_port": 53,
@@ -353,6 +457,7 @@ class AdGuardSync:
                             "category": app["category"],
                             "is_noise": app["is_noise"],
                             "bytes": 128,
+                            "direction": "out",
                             "source": "adguard",
                             "subnet_zone": zone,
                             "subnet_label": zlabel,
@@ -362,6 +467,36 @@ class AdGuardSync:
                             self.status["synced_events"] += 1
                         except asyncio.QueueFull:
                             break
+
+                        if self.dns_queue is not None:
+                            qtype = str((entry.get("question") or {}).get("type") or "A")
+                            rule = entry.get("rule") or ""
+                            reason = str(entry.get("reason") or "")
+                            is_blocked = bool(rule or "Filtered" in reason)
+                            rcode = "BLOCKED" if is_blocked else str((entry.get("response") or {}).get("rcode") or "NOERROR")
+                            elapsed_ms = entry.get("elapsedMs")
+                            try:
+                                resp_ms = round(float(elapsed_ms), 2) if elapsed_ms is not None else None
+                            except (TypeError, ValueError):
+                                resp_ms = None
+                            dns_row = {
+                                "ts": now_ts,
+                                "client_ip": client,
+                                "domain": qname,
+                                "qtype": qtype,
+                                "dns_server": "AdGuard Home",
+                                "rcode": rcode,
+                                "response_summary": "Geblokkeerd" if is_blocked else rcode,
+                                "response_ms": resp_ms,
+                                "cached": bool(entry.get("cached")),
+                                "blocked": is_blocked,
+                                "app_id": app["id"],
+                                "source": "adguard",
+                            }
+                            try:
+                                self.dns_queue.put_nowait(dns_row)
+                            except asyncio.QueueFull:
+                                pass
             except Exception as exc:
                 self.status["connected"] = False
                 self.status["error"] = str(exc)

@@ -3,11 +3,14 @@
 Een **100% gratis, open-source en overzichtelijke netwerkmonitor** als vervanger van `ntopng` in [Pterodactyl Panel](https://pterodactyl.io/).
 
 Gebouwd om precies de beperkingen van `ntopng Community Edition` op te lossen:
-- **Direct duidelijk dashboard** (Nederlands & Engels, donker/licht thema, strak op ultrawide én mobiel).
+- **UniFi-stijl netwerk- & onderzoeksplatform** (vaste linkerzijbalk, Nederlands & Engels, donker/licht thema, strak op ultrawide én mobiel).
 - **85+ herkenbare app-iconen** (YouTube, Netflix, Discord, WhatsApp, Steam, Spotify, TikTok, Instagram, Minecraft, Videoland, NPO Start, Ziggo GO, PlayStation, Xbox, ChatGPT, enz.) zonder externe CDN.
-- **100% gratis zonder betaalmuren of Pro-banners**, inclusief 30 dagen persistente historie in SQLite en live Pterodactyl-containerverkeer.
-- **Gebouwd voor Double NAT**: herkent automatisch je **Lokaal LAN** (bijv. `192.168.50.0/24`), **Modem NAT** (bijv. `192.168.178.0/24`) en **Docker / Pterodactyl** (`172.18.0.0/16`) — inclusief live topologie met latencies en publiek WAN-IP.
+- **100% gratis zonder betaalmuren of Pro-banners**, inclusief 30 dagen persistente historie in SQLite, Network Health (latency, packet loss, jitter, uptime), DNS Analytics, Beveiligingsmeldingen en live Pterodactyl-containerverkeer.
+- **Interactieve Netwerkkaart & Double NAT**: herkent automatisch je **Lokaal LAN** (bijv. `192.168.50.0/24`), **Modem NAT** (bijv. `192.168.178.0/24`) en **Docker / Pterodactyl** (`172.18.0.0/16`) met zoombare topologie, WAN-info en on-demand snelheidstest.
+- **Geavanceerde bandbreedte- & apparaatonderzoek**: zoombare grafiek met crosshair, punt vastzetten, pakketten/sec & context-correlatie op pieken, en eigen detailpagina's per app en apparaat.
 - **Geen ruis in je grafieken**: achtergrondverkeer zoals `mDNS`, `SSDP` en `SamsungSDP` wordt standaard netjes verborgen onder één schakelaar (*Systeemruis verbergen*).
+
+> **Bestaande NetScope server updaten?** Als `AUTO_UPDATE=true` aanstaat in Pterodactyl, hoef je alleen maar op **Restart** te klikken — de nieuwste versie wordt automatisch binnengehaald en lokaal gebouwd met behoud van al je opgeslagen data.
 
 ---
 

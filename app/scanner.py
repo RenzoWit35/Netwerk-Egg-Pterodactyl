@@ -71,7 +71,6 @@ def _reverse_dns_via_gateway(ip_str: str, gateway_ip: str) -> str:
         ancount = struct.unpack("!H", resp[6:8])[0]
         if ancount == 0:
             return ""
-        # Skip question
         pos = 12
         while pos < len(resp) and resp[pos] != 0:
             if (resp[pos] & 0xC0) == 0xC0:
@@ -83,7 +82,6 @@ def _reverse_dns_via_gateway(ip_str: str, gateway_ip: str) -> str:
         pos += 4
         if pos + 12 > len(resp):
             return ""
-        # Skip answer name
         if (resp[pos] & 0xC0) == 0xC0:
             pos += 2
         else:
@@ -104,20 +102,25 @@ def _reverse_dns_via_gateway(ip_str: str, gateway_ip: str) -> str:
 
 
 class NetworkScanner:
-    """Scant Lokaal LAN (ARP), Upstream Modem NAT (routed nmap) en Docker containers."""
+    """Scant Lokaal LAN (ARP), Upstream Modem NAT (routed nmap), IPv6-neigh en Docker containers."""
 
     def __init__(
         self,
         settings: Settings,
         db: Database,
         docker_monitor: DockerMonitor | None = None,
+        alert_engine: Any = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.docker_monitor = docker_monitor
+        self.alert_engine = alert_engine
         self.running = False
         self.last_scan_ts = 0
         self.last_scan_count = 0
+        self.last_duration_ms: float | None = None
+        self.scan_failures = 0
+        self.last_error = ""
         self._scanning_lock = asyncio.Lock()
 
     def _read_proc_arp(self) -> list[dict[str, str]]:
@@ -136,6 +139,30 @@ class NetworkScanner:
         except OSError:
             pass
         return entries
+
+    def _read_ipv6_by_mac(self) -> dict[str, str]:
+        """Koppel bekende niet-link-local IPv6-adressen aan MAC via `ip -6 neigh`."""
+        mapping: dict[str, str] = {}
+        try:
+            proc = subprocess.run(
+                ["ip", "-6", "neigh", "show"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    m = re.search(r"^([0-9a-fA-F:]+)\s+dev\s+\S+\s+lladdr\s+([0-9a-fA-F:]{17})", line)
+                    if not m:
+                        continue
+                    v6, mac = m.group(1), normalize_mac(m.group(2))
+                    if v6.lower().startswith("fe80:"):
+                        continue
+                    mapping.setdefault(mac, v6)
+        except (FileNotFoundError, subprocess.SubprocessError, OSError):
+            pass
+        return mapping
 
     def _run_arp_scan(self, iface: str) -> list[dict[str, str]]:
         if not iface:
@@ -206,6 +233,8 @@ class NetworkScanner:
         return entries
 
     def scan_once_sync(self) -> int:
+        t0 = time.perf_counter()
+        existing_by_ip = {d["ip"]: d for d in self.db.get_devices()}
         discovered: dict[str, dict[str, str]] = {}
 
         for row in self._read_proc_arp():
@@ -215,17 +244,14 @@ class NetworkScanner:
         for row in arp_rows:
             discovered[row["ip"]] = row
 
-        # Fallback: als arp-scan niet werkte op LOCAL_SUBNET, gebruik snelle nmap
         if not arp_rows and self.settings.local_subnet:
             for row in self._run_nmap_subnet(self.settings.local_subnet):
                 discovered.setdefault(row["ip"], row)
 
-        # Scan upstream modem-subnet (Double NAT hop 2) via routed ICMP/TCP ping
         if self.settings.upstream_subnet and self.settings.upstream_subnet != self.settings.local_subnet:
             for row in self._run_nmap_subnet(self.settings.upstream_subnet):
                 discovered.setdefault(row["ip"], row)
 
-        # Voeg bekende gateways altijd toe als ankerpunten voor de UI
         for gw_ip in (self.settings.inner_gateway, self.settings.outer_gateway):
             if gw_ip and gw_ip not in discovered:
                 discovered.setdefault(
@@ -233,7 +259,7 @@ class NetworkScanner:
                     {"ip": gw_ip, "mac": "", "interface": self.settings.interface_1, "vendor": ""},
                 )
 
-        # Verrijk en sla alle gevonden apparaten op
+        ipv6_map = self._read_ipv6_by_mac()
         now = int(time.time())
         for ip, info in discovered.items():
             zone, zlabel = classify_subnet(ip, self.settings)
@@ -261,6 +287,14 @@ class NetworkScanner:
                 inner_gateway=self.settings.inner_gateway,
                 outer_gateway=self.settings.outer_gateway,
             )
+
+            prev_dev = existing_by_ip.get(ip)
+            if self.alert_engine:
+                if prev_dev is None:
+                    self.alert_engine.on_new_device(ip, mac, hostname, vendor, zone)
+                elif mac and prev_dev.get("mac") and mac != prev_dev.get("mac"):
+                    self.alert_engine.on_mac_change(ip, prev_dev["mac"], mac)
+
             self.db.upsert_device(
                 ip=ip,
                 mac=mac,
@@ -272,9 +306,9 @@ class NetworkScanner:
                 interface=info.get("interface", ""),
                 is_online=1,
                 now=now,
+                ipv6=ipv6_map.get(mac, ""),
             )
 
-        # Voeg Docker / Pterodactyl containers ook als apparaten toe
         if self.docker_monitor and self.docker_monitor.containers:
             for c in self.docker_monitor.containers:
                 cip = c.get("ip")
@@ -292,16 +326,25 @@ class NetworkScanner:
                     interface=self.settings.interface_2 or "docker0",
                     is_online=1,
                     now=now,
+                    connection_type="docker",
                 )
 
-        self.db.mark_stale_offline(cutoff_seconds=600)
+        self.db.mark_stale_offline(cutoff_seconds=1200, recent_seconds=300)
+        if self.alert_engine:
+            self.alert_engine.baseline_ready = True
         self.last_scan_ts = now
         self.last_scan_count = len(discovered)
+        self.last_duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return len(discovered)
 
     async def scan_now(self) -> int:
         async with self._scanning_lock:
-            return await asyncio.to_thread(self.scan_once_sync)
+            try:
+                return await asyncio.to_thread(self.scan_once_sync)
+            except Exception as exc:
+                self.scan_failures += 1
+                self.last_error = str(exc)
+                raise
 
     async def run(self) -> None:
         self.running = True

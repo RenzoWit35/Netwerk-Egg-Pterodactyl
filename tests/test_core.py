@@ -6,18 +6,22 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import struct
 import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from app.alerts import AlertEngine
 from app.app_catalog import APPS, identify_app
 from app.config import Settings, classify_subnet
 from app.database import Database
+from app.health import SystemMonitor, parse_ping_stats
 from app.main import create_app
 from app.oui_vendors import infer_device_type, lookup_vendor, normalize_mac
 from app.sniffer import (
+    parse_dns_details,
     parse_dns_packet,
     parse_http_host,
     parse_ip_packet,
@@ -307,6 +311,89 @@ def test_fastapi_endpoints_empty_db(tmp_path: Path) -> None:
         assert ov["top_apps"] == []
         assert client.get("/api/apps").json()["apps"] == []
         assert client.get("/api/activity").json()["events"] == []
+        assert client.get("/api/health-metrics").json()["latency_ms"] is None
+        assert client.get("/api/dns/analytics").json()["summary"]["total_queries"] == 0
+        assert client.get("/api/alerts").json()["alerts"] == []
+
+
+def test_v1_database_migration(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE devices (
+            ip TEXT PRIMARY KEY, mac TEXT, hostname TEXT, custom_name TEXT,
+            vendor TEXT, device_type TEXT, subnet_zone TEXT, subnet_label TEXT,
+            interface TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+            bytes_in INTEGER DEFAULT 0, bytes_out INTEGER DEFAULT 0,
+            query_count INTEGER DEFAULT 0, is_online INTEGER DEFAULT 1
+        );
+        CREATE TABLE activity_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, src_ip TEXT NOT NULL,
+            dst_ip TEXT, dst_port INTEGER, proto TEXT, domain TEXT,
+            app_id TEXT NOT NULL, app_name TEXT NOT NULL, category TEXT,
+            bytes INTEGER DEFAULT 0, source TEXT NOT NULL, is_noise INTEGER DEFAULT 0
+        );
+        CREATE TABLE bandwidth_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+            interface TEXT NOT NULL, rx_bps REAL NOT NULL, tx_bps REAL NOT NULL
+        );
+        INSERT INTO devices (ip, custom_name, first_seen, last_seen) VALUES ('192.168.50.101', 'Mijn PC', 1000, 1005);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(str(db_file))
+    try:
+        devs = db.get_devices()
+        assert len(devs) == 1 and devs[0]["custom_name"] == "Mijn PC"
+        assert "ipv6" in devs[0] and "status" in devs[0] and "notes" in devs[0]
+        db.record_dns_batch([{"client_ip": "192.168.50.101", "domain": "youtube.com", "qtype": "A", "rcode": "NOERROR", "response_ms": 12.0}])
+        assert db.get_dns_analytics()["summary"]["total_queries"] == 1
+    finally:
+        db.close()
+
+
+def test_dns_details_alerts_health_and_v2_endpoints(tmp_path: Path) -> None:
+    pkt = _build_dns_response_with_pointer("www.youtube.com", "142.250.179.206")
+    details = parse_dns_details(pkt)
+    assert details["qtype"] == "A" and details["rcode"] == "NOERROR"
+    assert "142.250.179.206" in details["response_summary"]
+
+    ping_out = "4 packets transmitted, 4 received, 0% packet loss, time 3005ms\nrtt min/avg/max/mdev = 9.10/11.25/14.20/1.45 ms"
+    p = parse_ping_stats(ping_out)
+    assert p["online"] is True and p["latency_ms"] == 11.25 and p["packet_loss_pct"] == 0.0 and p["jitter_ms"] == 1.45
+
+    db = Database(str(tmp_path / "alerts.db"))
+    try:
+        ae = AlertEngine(db)
+        ae.baseline_ready = True
+        ae.on_new_device("192.168.50.222", "AA:BB:CC:DD:EE:FF", "Test", "Apple", "inner_lan")
+        ae.on_new_device("192.168.50.222", "AA:BB:CC:DD:EE:FF", "Test", "Apple", "inner_lan")  # dedupe!
+        alerts = db.get_alerts()
+        assert len(alerts) == 1 and alerts[0]["is_confirmed"] is True
+        updated = db.update_alert_status(alerts[0]["id"], "acknowledged")
+        assert updated is not None and updated["status"] == "acknowledged"
+    finally:
+        db.close()
+
+    cfg = Settings(data_dir=str(tmp_path / "v2_demo"), demo_mode=True, enable_dns_monitor=False, monitor_docker=False)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        hm = client.get("/api/health-metrics").json()
+        assert hm["online"] is True and hm["uptime_pct"] == 100.0
+        dns = client.get("/api/dns/analytics").json()
+        assert dns["summary"]["total_queries"] >= 10
+        assert client.get("/api/history").status_code == 200
+        assert client.get("/api/system").json()["api_health"] == "ok"
+        ov = client.get("/api/overview").json()
+        ctx = client.get(f"/api/bandwidth/context?ts={ov['bandwidth'][-1]['ts']}").json()
+        assert "active_connections" in ctx
+        al_list = client.get("/api/alerts").json()["alerts"]
+        assert len(al_list) >= 1
+        assert client.patch(f"/api/alerts/{al_list[0]['id']}", json={"status": "resolved"}).status_code == 200
+        assert client.post("/api/wan/speedtest").json()["download_mbps"] > 0
 
 
 def test_eggs_and_icons_consistency() -> None:

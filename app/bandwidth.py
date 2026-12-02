@@ -9,6 +9,7 @@ import logging
 import os
 import socket
 import time
+from collections import deque
 from typing import Any
 
 from .config import Settings
@@ -31,30 +32,36 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def _read_sysfs_bytes(iface: str) -> tuple[int, int] | None:
+def _read_sysfs_stats(iface: str) -> tuple[int, int, int, int] | None:
     if not iface:
         return None
-    rx_path = f"/sys/class/net/{iface}/statistics/rx_bytes"
-    tx_path = f"/sys/class/net/{iface}/statistics/tx_bytes"
+    base = f"/sys/class/net/{iface}/statistics"
     try:
-        with open(rx_path, "r", encoding="utf-8") as f:
-            rx = int(f.read().strip())
-        with open(tx_path, "r", encoding="utf-8") as f:
-            tx = int(f.read().strip())
-        return (rx, tx)
+        with open(f"{base}/rx_bytes", "r", encoding="utf-8") as f:
+            rx_bytes = int(f.read().strip())
+        with open(f"{base}/tx_bytes", "r", encoding="utf-8") as f:
+            tx_bytes = int(f.read().strip())
+        with open(f"{base}/rx_packets", "r", encoding="utf-8") as f:
+            rx_pkts = int(f.read().strip())
+        with open(f"{base}/tx_packets", "r", encoding="utf-8") as f:
+            tx_pkts = int(f.read().strip())
+        return (rx_bytes, tx_bytes, rx_pkts, tx_pkts)
     except (OSError, ValueError):
         return None
 
 
 class InterfaceMonitor:
-    """Meet live RX/TX snelheden (in bits/sec) op INTERFACE_1 en INTERFACE_2."""
+    """Meet live RX/TX snelheden (bits/sec), interval-bytes en pakketten/sec op INTERFACE_1 en INTERFACE_2."""
 
-    def __init__(self, settings: Settings, db: Database) -> None:
+    def __init__(self, settings: Settings, db: Database, alert_engine: Any = None) -> None:
         self.settings = settings
         self.db = db
+        self.alert_engine = alert_engine
         self.running = False
-        self._prev: dict[str, tuple[int, int, float]] = {}
+        self._prev: dict[str, tuple[int, int, int, int, float]] = {}
         self.current: dict[str, dict[str, Any]] = {}
+        self._rx_hist: deque[float] = deque(maxlen=60)
+        self._tx_hist: deque[float] = deque(maxlen=60)
 
     def sample_once(self) -> dict[str, dict[str, Any]]:
         now_mono = time.monotonic()
@@ -65,39 +72,75 @@ class InterfaceMonitor:
 
         results: dict[str, dict[str, Any]] = {}
         for iface in ifaces:
-            counts = _read_sysfs_bytes(iface)
+            counts = _read_sysfs_stats(iface)
             if counts is None:
                 continue
-            rx, tx = counts
+            rx_b, tx_b, rx_p, tx_p = counts
             prev = self._prev.get(iface)
-            self._prev[iface] = (rx, tx, now_mono)
+            self._prev[iface] = (rx_b, tx_b, rx_p, tx_p, now_mono)
             if prev is None:
                 continue
-            prev_rx, prev_tx, prev_t = prev
+            prev_rx_b, prev_tx_b, prev_rx_p, prev_tx_p, prev_t = prev
             dt = max(0.2, now_mono - prev_t)
-            # Converteer byte-delta naar bits per seconde (bps)
-            rx_bps = max(0.0, (rx - prev_rx) * 8.0 / dt)
-            tx_bps = max(0.0, (tx - prev_tx) * 8.0 / dt)
-            self.db.record_bandwidth(now_ts, iface, rx_bps, tx_bps)
+            rx_delta = max(0, rx_b - prev_rx_b)
+            tx_delta = max(0, tx_b - prev_tx_b)
+            rx_bps = rx_delta * 8.0 / dt
+            tx_bps = tx_delta * 8.0 / dt
+            rx_pps = max(0.0, (rx_p - prev_rx_p) / dt)
+            tx_pps = max(0.0, (tx_p - prev_tx_p) / dt)
+
+            self.db.record_bandwidth(
+                now_ts,
+                iface,
+                rx_bps,
+                tx_bps,
+                rx_bytes_delta=rx_delta,
+                tx_bytes_delta=tx_delta,
+                rx_pps=round(rx_pps, 1),
+                tx_pps=round(tx_pps, 1),
+                interval_sec=round(dt, 2),
+            )
             results[iface] = {
                 "interface": iface,
                 "rx_bps": round(rx_bps, 2),
                 "tx_bps": round(tx_bps, 2),
-                "rx_bytes_total": rx,
-                "tx_bytes_total": tx,
+                "rx_bytes_delta": rx_delta,
+                "tx_bytes_delta": tx_delta,
+                "rx_pps": round(rx_pps, 1),
+                "tx_pps": round(tx_pps, 1),
+                "interval_sec": round(dt, 2),
+                "rx_bytes_total": rx_b,
+                "tx_bytes_total": tx_b,
             }
 
-        # Gebruik primaire interface als 'all' (voorkomt dubbeltelling met docker-bridge pterodactyl0)
         primary = results.get(self.settings.interface_1)
         if primary is None and results:
             primary = next(iter(results.values()))
         if primary is not None:
-            self.db.record_bandwidth(now_ts, "all", primary["rx_bps"], primary["tx_bps"])
+            self.db.record_bandwidth(
+                now_ts,
+                "all",
+                primary["rx_bps"],
+                primary["tx_bps"],
+                rx_bytes_delta=primary["rx_bytes_delta"],
+                tx_bytes_delta=primary["tx_bytes_delta"],
+                rx_pps=primary["rx_pps"],
+                tx_pps=primary["tx_pps"],
+                interval_sec=primary["interval_sec"],
+            )
             results["all"] = {
                 "interface": "all",
                 "rx_bps": primary["rx_bps"],
                 "tx_bps": primary["tx_bps"],
+                "rx_pps": primary["rx_pps"],
+                "tx_pps": primary["tx_pps"],
             }
+            self._rx_hist.append(primary["rx_bps"])
+            self._tx_hist.append(primary["tx_bps"])
+            if self.alert_engine and len(self._rx_hist) >= 10:
+                avg_rx = sum(self._rx_hist) / len(self._rx_hist)
+                avg_tx = sum(self._tx_hist) / len(self._tx_hist)
+                self.alert_engine.record_bandwidth_sample(primary["rx_bps"], primary["tx_bps"], avg_rx, avg_tx)
 
         self.current = results
         return results
@@ -182,9 +225,9 @@ class DockerMonitor:
 
             is_ptero = (
                 "pterodactyl" in " ".join(net_names).lower()
-                or "Service" in labels and labels.get("Service") == "Pterodactyl"
+                or (labels.get("Service") == "Pterodactyl")
                 or "ghcr.io/pterodactyl" in image.lower()
-                or len(name) == 36 and name.count("-") == 4
+                or (len(name) == 36 and name.count("-") == 4)
             )
 
             rx_bytes = 0

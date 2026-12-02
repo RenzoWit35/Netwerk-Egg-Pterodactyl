@@ -180,28 +180,69 @@ def _decode_dns_name(payload: bytes, offset: int) -> tuple[str, int] | None:
     return (".".join(labels).lower().rstrip("."), end_pos)
 
 
-def parse_dns_packet(payload: bytes) -> tuple[list[str], list[tuple[str, str]]]:
-    """Parseer vragen (queries) en A/AAAA-antwoorden uit een rauw DNS-pakket."""
+_DNS_QTYPES = {
+    1: "A",
+    2: "NS",
+    5: "CNAME",
+    6: "SOA",
+    12: "PTR",
+    15: "MX",
+    16: "TXT",
+    28: "AAAA",
+    33: "SRV",
+    64: "SVCB",
+    65: "HTTPS",
+    255: "ANY",
+}
+
+_DNS_RCODES = {
+    0: "NOERROR",
+    1: "FORMERR",
+    2: "SERVFAIL",
+    3: "NXDOMAIN",
+    4: "NOTIMP",
+    5: "REFUSED",
+}
+
+
+def parse_dns_details(payload: bytes) -> dict[str, Any]:
+    """Parseer uitgebreide DNS-velden (qtype, rcode, antwoorden, min_ttl) voor analytics."""
+    empty = {
+        "questions": [],
+        "a_records": [],
+        "qtype": "A",
+        "rcode": "NOERROR",
+        "response_summary": "",
+        "min_ttl": 0,
+    }
     if len(payload) < 12:
-        return ([], [])
-    _, _, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", payload[:12])
+        return empty
+    _, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", payload[:12])
     qdcount = min(qdcount, 16)
     ancount = min(ancount, 32)
+    rcode_num = flags & 0x0F
+    rcode = _DNS_RCODES.get(rcode_num, f"RCODE{rcode_num}")
     pos = 12
     questions: list[str] = []
     a_records: list[tuple[str, str]] = []
+    qtype_str = "A"
+    min_ttl: int | None = None
 
-    for _ in range(qdcount):
+    for idx in range(qdcount):
         res = _decode_dns_name(payload, pos)
         if res is None:
-            return (questions, a_records)
+            return {**empty, "questions": questions, "a_records": a_records, "qtype": qtype_str, "rcode": rcode}
         qname, pos = res
         if pos + 4 > len(payload):
-            return (questions, a_records)
-        pos += 4  # qtype + qclass
+            return {**empty, "questions": questions, "a_records": a_records, "qtype": qtype_str, "rcode": rcode}
+        qt, _qc = struct.unpack("!HH", payload[pos : pos + 4])
+        if idx == 0:
+            qtype_str = _DNS_QTYPES.get(qt, f"TYPE{qt}")
+        pos += 4
         if qname:
             questions.append(qname)
 
+    summaries: list[str] = []
     for _ in range(ancount):
         res = _decode_dns_name(payload, pos)
         if res is None:
@@ -209,21 +250,48 @@ def parse_dns_packet(payload: bytes) -> tuple[list[str], list[tuple[str, str]]]:
         rname, pos = res
         if pos + 10 > len(payload):
             break
-        rtype, _rclass, _ttl, rdlength = struct.unpack("!HHIH", payload[pos : pos + 10])
+        rtype, _rclass, ttl, rdlength = struct.unpack("!HHIH", payload[pos : pos + 10])
         pos += 10
         if pos + rdlength > len(payload):
             break
         rdata = payload[pos : pos + rdlength]
         pos += rdlength
-        if rname:
-            if rtype == 1 and rdlength == 4:
-                ip_str = socket.inet_ntop(socket.AF_INET, rdata)
+        if min_ttl is None or ttl < min_ttl:
+            min_ttl = ttl
+        if rtype == 1 and rdlength == 4:
+            ip_str = socket.inet_ntop(socket.AF_INET, rdata)
+            if rname:
                 a_records.append((rname, ip_str))
-            elif rtype == 28 and rdlength == 16:
-                ip_str = socket.inet_ntop(socket.AF_INET6, rdata)
+            summaries.append(ip_str)
+        elif rtype == 28 and rdlength == 16:
+            ip_str = socket.inet_ntop(socket.AF_INET6, rdata)
+            if rname:
                 a_records.append((rname, ip_str))
+            summaries.append(ip_str)
+        elif rtype in (5, 12):
+            cname_res = _decode_dns_name(payload, pos - rdlength)
+            if cname_res and cname_res[0]:
+                summaries.append(cname_res[0])
 
-    return (questions, a_records)
+    if not summaries:
+        summary = rcode if rcode != "NOERROR" else "NODATA"
+    else:
+        summary = ", ".join(summaries[:3])
+
+    return {
+        "questions": questions,
+        "a_records": a_records,
+        "qtype": qtype_str,
+        "rcode": rcode,
+        "response_summary": summary,
+        "min_ttl": int(min_ttl or 0),
+    }
+
+
+def parse_dns_packet(payload: bytes) -> tuple[list[str], list[tuple[str, str]]]:
+    """Parseer vragen (queries) en A/AAAA-antwoorden uit een rauw DNS-pakket."""
+    info = parse_dns_details(payload)
+    return (info["questions"], info["a_records"])
 
 
 def parse_http_host(payload: bytes) -> str | None:
@@ -355,11 +423,13 @@ class PacketSniffer:
         domain_cache: BoundedDomainCache,
         event_queue: asyncio.Queue[dict[str, Any]],
         mdns_callback: Any = None,
+        alert_engine: Any = None,
     ) -> None:
         self.settings = settings
         self.domain_cache = domain_cache
         self.event_queue = event_queue
         self.mdns_callback = mdns_callback
+        self.alert_engine = alert_engine
         self.running = False
         self.status_by_iface: dict[str, dict[str, Any]] = {}
         self._recent_dedupe: OrderedDict[tuple[str, str, str], float] = OrderedDict()
@@ -391,16 +461,21 @@ class PacketSniffer:
         src_zone, src_label = classify_subnet(src_ip, self.settings)
         dst_zone, dst_label = classify_subnet(dst_ip, self.settings)
 
-        # Bepaal welke zijde de lokale client is
+        # Bepaal welke zijde de lokale client is en richting (in/out)
         client_ip = src_ip
         remote_ip = dst_ip
         client_zone = src_zone
         client_label = src_label
+        direction = "out"
         if not _is_local_zone(src_zone) and _is_local_zone(dst_zone):
             client_ip = dst_ip
             remote_ip = src_ip
             client_zone = dst_zone
             client_label = dst_label
+            direction = "in"
+
+        if self.alert_engine and _is_local_zone(src_zone) and src_port != 53 and dst_port != 53:
+            self.alert_engine.record_port_activity(src_ip, dst_ip, dst_port)
 
         domain = ""
         proto_tag = pkt["proto"]
@@ -486,6 +561,7 @@ class PacketSniffer:
             "category": app["category"],
             "is_noise": app["is_noise"],
             "bytes": max(pkt_len, 64),
+            "direction": direction,
             "source": f"sniffer:{iface}",
             "subnet_zone": client_zone,
             "subnet_label": client_label,

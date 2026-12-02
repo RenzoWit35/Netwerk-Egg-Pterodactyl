@@ -34,6 +34,7 @@ jobs:
       - name: Check frontend JavaScript syntax
         run: |
           node --check app/static/icons.js
+          node --check app/static/charts.js
           node --check app/static/app.js
 
       - name: Validate Pterodactyl Egg JSON and shell scripts
